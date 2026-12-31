@@ -429,6 +429,18 @@ class EncryptedFileStore:
             raise ValueError(f"Refusing to read unencrypted file in protected directory: {orig_abs}")
         return raw
 
+    def is_in_memory(self, path: os.PathLike | str) -> bool:
+        """Return True if path currently resides in the in-memory encrypted blob store."""
+        norm = _normalize_path(path)
+        with self._lock:
+            return norm in self._mem_blobs
+
+    def is_protected_path(self, path: os.PathLike | str) -> bool:
+        """Return True if path lies inside any registered protected directory."""
+        norm = _normalize_path(path)
+        with self._lock:
+            return self._is_protected_path_locked(norm)
+
     def exists(self, path: os.PathLike | str) -> bool:
         orig_abs = os.path.abspath(os.fspath(path))
         norm = os.path.normcase(orig_abs)

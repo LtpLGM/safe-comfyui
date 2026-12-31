@@ -40,6 +40,8 @@ from app.assets.services.schemas import (
     UserMetadata,
 )
 from app.database.db import create_session, create_write_session
+from safe_comfyui import is_safe_mode
+from safe_comfyui.encrypted_store import encrypted_store
 
 
 def _record_to_detail_result(session, record) -> AssetDetailResult:
@@ -180,7 +182,11 @@ def _drop_unused_content(session, content_id: str) -> None:
     if content.is_missing or session.scalar(select(AssetContent.id).where(AssetContent.path == content.path).limit(1)):
         return
     try:
-        os.remove(content.path)
+        if is_safe_mode():
+            if encrypted_store.exists(content.path):
+                encrypted_store.remove(content.path)
+        else:
+            os.remove(content.path)
     except OSError:
         logging.warning("Could not remove preview file %s", content.path, exc_info=True)
 
@@ -296,11 +302,16 @@ def resolve_asset_for_download(
             raise ValueError(f"AssetReference {reference_id} not found")
 
         content = session.get(AssetContent, record.content_id)
-        if (
-            content is None
-            or content.is_missing
-            or not os.path.isfile(content.path)
-        ):
+        file_exists = (
+            False
+            if content is None
+            else (
+                encrypted_store.isfile(content.path)
+                if is_safe_mode()
+                else os.path.isfile(content.path)
+            )
+        )
+        if content is None or content.is_missing or not file_exists:
             raise FileNotFoundError(
                 f"No live content for AssetReference {reference_id} "
                 f"(content id={record.content_id}, name={record.name})"

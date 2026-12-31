@@ -10,7 +10,7 @@ from typing import Any, Literal
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 DEFAULT_SAFE_PASSPHRASE = "114514"
 _STATIC_KDF_SALT = b"Safe-ComfyUI-static-salt-v1"

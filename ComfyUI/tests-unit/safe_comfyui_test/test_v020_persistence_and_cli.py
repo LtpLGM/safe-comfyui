@@ -38,7 +38,7 @@ CRYPTO_SCRIPT = WORKSPACE_ROOT / "scripts" / "safe_crypto.py"
 
 
 def test_version_and_default_passphrase():
-    assert safe_comfyui.__version__ == "0.2.0"
+    assert safe_comfyui.__version__ == "0.2.1"
     assert DEFAULT_SAFE_PASSPHRASE == "114514"
     assert DEFAULT_WEIGHT_PASSPHRASE == "114514"
 

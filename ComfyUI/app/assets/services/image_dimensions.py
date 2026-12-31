@@ -6,9 +6,13 @@ into ``AssetReference.system_metadata``.
 """
 from __future__ import annotations
 
+import io
 import logging
 import struct
 from typing import Any
+
+from safe_comfyui import is_safe_mode
+from safe_comfyui.encrypted_store import encrypted_store
 
 logger = logging.getLogger(__name__)
 
@@ -26,38 +30,45 @@ def _read_cstring(f) -> bytes:
     raise ValueError("EXR header name too long")
 
 
+def _read_exr_windows_from_stream(f) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    windows: dict[bytes, tuple[int, int]] = {}
+    if f.read(4) != _EXR_MAGIC:
+        return None
+    f.read(4)  # version and flags
+    for _ in range(_EXR_MAX_ATTRIBUTES):
+        name = _read_cstring(f)
+        if not name:
+            break
+        _read_cstring(f)  # attribute type
+        (size,) = struct.unpack("<i", f.read(4))
+        if size < 0:
+            return None
+        if name in (b"displayWindow", b"dataWindow") and size == 16:
+            if name in windows:
+                return None  # decoders differ on which copy applies
+            x_min, y_min, x_max, y_max = struct.unpack("<4i", f.read(16))
+            windows[name] = (x_max - x_min + 1, y_max - y_min + 1)
+        else:
+            f.seek(size, 1)
+    display, data = windows.get(b"displayWindow"), windows.get(b"dataWindow")
+    if display is None or data is None or min(*display, *data) <= 0:
+        return None
+    return display, data
+
+
 def read_exr_windows(file_path: str) -> tuple[tuple[int, int], tuple[int, int]] | None:
     """(display, data) window sizes as (width, height), read from the header alone.
 
     Pillow can't open EXR, and opening it with PyAV buffers the whole file.
     """
-    windows: dict[bytes, tuple[int, int]] = {}
     try:
+        if is_safe_mode():
+            raw = encrypted_store.read_bytes(file_path)
+            return _read_exr_windows_from_stream(io.BytesIO(raw))
         with open(file_path, "rb") as f:
-            if f.read(4) != _EXR_MAGIC:
-                return None
-            f.read(4)  # version and flags
-            for _ in range(_EXR_MAX_ATTRIBUTES):
-                name = _read_cstring(f)
-                if not name:
-                    break
-                _read_cstring(f)  # attribute type
-                (size,) = struct.unpack("<i", f.read(4))
-                if size < 0:
-                    return None
-                if name in (b"displayWindow", b"dataWindow") and size == 16:
-                    if name in windows:
-                        return None  # decoders differ on which copy applies
-                    x_min, y_min, x_max, y_max = struct.unpack("<4i", f.read(16))
-                    windows[name] = (x_max - x_min + 1, y_max - y_min + 1)
-                else:
-                    f.seek(size, 1)
+            return _read_exr_windows_from_stream(f)
     except (OSError, ValueError, struct.error):
         return None
-    display, data = windows.get(b"displayWindow"), windows.get(b"dataWindow")
-    if display is None or data is None or min(*display, *data) <= 0:
-        return None
-    return display, data
 
 
 def extract_image_dimensions(
@@ -98,8 +109,13 @@ def extract_image_dimensions(
         return None
 
     try:
-        with Image.open(file_path) as img:
-            width, height = img.size
+        if is_safe_mode():
+            raw = encrypted_store.read_bytes(file_path)
+            with Image.open(io.BytesIO(raw)) as img:
+                width, height = img.size
+        else:
+            with Image.open(file_path) as img:
+                width, height = img.size
     except (OSError, UnidentifiedImageError, ValueError) as exc:
         logger.debug(
             "Failed to read image dimensions from %s: %s", file_path, exc

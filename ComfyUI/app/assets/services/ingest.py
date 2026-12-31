@@ -62,6 +62,8 @@ class _SafeStat:
         self.st_size = size_bytes
         self.st_mtime_ns = mtime_ns
         self.st_ctime_ns = mtime_ns
+        self.st_mtime = mtime_ns / 1_000_000_000
+        self.st_ctime = self.st_mtime
 
 
 def _safe_stat(path: str) -> _SafeStat:
@@ -90,7 +92,12 @@ def _extract_system_metadata_sync(
     instead of waiting for the background enrich pass to fill it.
     """
     if is_safe_mode():
-        return {"content_type": mime_type} if mime_type else {}
+        system_metadata: dict[str, Any] = {"content_type": mime_type} if mime_type else {}
+        if mime_type and mime_type.startswith("image/"):
+            dims = extract_media_metadata(locator, mime_type=mime_type)
+            if dims:
+                system_metadata.update(dims)
+        return system_metadata
     metadata = extract_file_metadata(
         locator,
         stat_result=stat_result,

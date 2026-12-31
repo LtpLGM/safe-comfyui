@@ -17,6 +17,8 @@ from sqlalchemy.orm import Session
 
 from app.assets import mode
 from app.assets.database.models import AssetContent
+from safe_comfyui import is_safe_mode
+from safe_comfyui.encrypted_store import encrypted_store
 
 
 def is_temp_path(path: str) -> bool:
@@ -29,6 +31,17 @@ def is_temp_path(path: str) -> bool:
 
 
 def _stat_consistent(content: AssetContent) -> bool:
+    if is_safe_mode():
+        try:
+            size_bytes = encrypted_store.getsize(content.path)
+            mtime_ns = int(encrypted_store.getmtime(content.path) * 1_000_000_000)
+        except (FileNotFoundError, OSError):
+            return False
+        if content.mtime_ns is not None and mtime_ns != content.mtime_ns:
+            return False
+        if size_bytes != content.size_bytes:
+            return False
+        return True
     try:
         stat = os.stat(content.path)
     except FileNotFoundError:
@@ -41,9 +54,14 @@ def _stat_consistent(content: AssetContent) -> bool:
 
 
 def _qualifies(content: AssetContent) -> bool:
+    file_exists = (
+        encrypted_store.isfile(content.path)
+        if is_safe_mode()
+        else os.path.isfile(content.path)
+    )
     return (
         not content.is_missing
-        and os.path.isfile(content.path)
+        and file_exists
         and _stat_consistent(content)
         and not is_temp_path(content.path)
     )

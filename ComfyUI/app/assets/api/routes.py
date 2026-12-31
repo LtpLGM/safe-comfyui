@@ -73,6 +73,12 @@ from app.assets.services.cursor import (
 )
 from app.assets.services.tagging import list_tag_histogram
 from app.database.db import create_session
+from safe_comfyui import is_safe_mode, should_strip_metadata
+from safe_comfyui.encrypted_store import (
+    encrypted_store,
+    is_scfs_file,
+    strip_image_metadata_bytes,
+)
 
 ROUTES = web.RouteTableDef()
 USER_MANAGER: user_manager.UserManager | None = None
@@ -620,6 +626,36 @@ async def download_asset_content(request: web.Request) -> web.Response:
 
     # debug, not info: preview_url points here, so every thumbnail render is a fetch.
     logging.debug("download_asset_content: path=%s, type=%s, name=%s", abs_path, content_type, filename)
+
+    if is_safe_mode() and (
+        encrypted_store.is_in_memory(abs_path)
+        or encrypted_store.is_protected_path(abs_path)
+        or is_scfs_file(abs_path)
+    ):
+        try:
+            body_bytes = encrypted_store.read_bytes(abs_path)
+        except FileNotFoundError:
+            return _build_error_response(
+                404, "FILE_NOT_FOUND", "Underlying file not found on disk."
+            )
+        except ValueError as exc:
+            logging.warning(
+                "download_asset_content failed to decrypt %s: %s", abs_path, exc
+            )
+            return _build_error_response(
+                500, "DECRYPTION_FAILED", "Failed to decrypt asset content."
+            )
+        if should_strip_metadata():
+            body_bytes = strip_image_metadata_bytes(body_bytes, filename or abs_path)
+        return web.Response(
+            body=body_bytes,
+            content_type=content_type,
+            headers={
+                "Content-Disposition": cd,
+                "X-Content-Type-Options": "nosniff",
+                **extra_headers,
+            },
+        )
 
     file_size = os.path.getsize(abs_path)
 

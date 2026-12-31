@@ -33,7 +33,7 @@ from app.assets.api.routes import _build_error_response, _require_assets_feature
 from app.assets.services.path_utils import get_asset_category_and_relative_path
 from app.assets.services.schemas import ExportableAssetFile
 from comfy_execution.jobs import validate_job_id
-from safe_comfyui import is_safe_mode
+from safe_comfyui import is_safe_mode, should_strip_metadata
 from safe_comfyui.encrypted_store import encrypted_store, strip_image_metadata_bytes
 
 NamingStrategy = Literal["group_by_job_id", "preserve", "asset_id", "group_by_job_time"]
@@ -341,7 +341,8 @@ def write_archive(
             for entry, arcname in assigned:
                 try:
                     raw = encrypted_store.read_bytes(entry.abs_path)
-                    raw = strip_image_metadata_bytes(raw, entry.name)
+                    if should_strip_metadata():
+                        raw = strip_image_metadata_bytes(raw, entry.name)
                 except OSError:
                     logging.warning("Asset export skipped unreadable file %s", entry.abs_path)
                     on_file_done(entry, False)
