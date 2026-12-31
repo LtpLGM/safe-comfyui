@@ -12,7 +12,7 @@ if args.list_feature_flags:
 
 if getattr(args, "safe_version", False):
     import safe_comfyui
-    print(f"Safe-ComfyUI {safe_comfyui.__version__}")  # noqa: T201
+    print(safe_comfyui.format_version_banner())  # noqa: T201
     raise SystemExit(0)
 
 import os
@@ -751,6 +751,7 @@ if __name__ == "__main__":
     # Running directly, just start ComfyUI.
     logging.info("Python version: {}".format(sys.version))
     logging.info("ComfyUI version: {}".format(comfyui_version.__version__))
+    logging.info("Safe-ComfyUI version: {}".format(safe_comfyui.__version__))
     for package in ("comfy-aimdo", "comfy-kitchen"):
         try:
             logging.info("{} version: {}".format(package, importlib.metadata.version(package)))

@@ -780,7 +780,11 @@ async def upload_asset(request: web.Request) -> web.Response:
                 return _build_error_response(
                     404, "ASSET_NOT_FOUND", f"Asset content {spec.hash} does not exist"
                 )
-        elif parsed.tmp_path and os.path.exists(parsed.tmp_path):
+        elif parsed.tmp_path and (
+            encrypted_store.exists(parsed.tmp_path)
+            if is_safe_mode()
+            else os.path.exists(parsed.tmp_path)
+        ):
             result = upload_from_temp_path(
                 temp_path=parsed.tmp_path,
                 name=spec.name,

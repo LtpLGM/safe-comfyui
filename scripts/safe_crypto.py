@@ -256,7 +256,11 @@ def process_batch(
 
 
 def _interactive_menu() -> int:
-    print(f"=== Safe-ComfyUI v{safe_comfyui.__version__} 一键加解密工具（默认密码: {DEFAULT_SAFE_PASSPHRASE}）===")
+    print(
+        f"=== Safe-ComfyUI v{safe_comfyui.__version__} "
+        f"(ComfyUI v{safe_comfyui.get_comfyui_version()}) "
+        f"一键加解密工具（默认密码: {DEFAULT_SAFE_PASSPHRASE}）==="
+    )
     print("1. 加密单个文件或目录（支持通配符）")
     print("2. 解密单个文件或目录（支持通配符）")
     print("3. 一键解密 ComfyUI 加密日志 (ComfyUI/comfyui_detail.log)")
@@ -314,7 +318,11 @@ def _interactive_menu() -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="safe_crypto.py",
-        description=f"Safe-ComfyUI v{safe_comfyui.__version__} 一键与通配符批量加解密工具（默认密码 {DEFAULT_SAFE_PASSPHRASE}）",
+        description=(
+            f"Safe-ComfyUI v{safe_comfyui.__version__} "
+            f"(ComfyUI v{safe_comfyui.get_comfyui_version()}) "
+            f"一键与通配符批量加解密工具（默认密码 {DEFAULT_SAFE_PASSPHRASE}）"
+        ),
     )
     sub = parser.add_subparsers(dest="command")
 

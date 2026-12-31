@@ -10,6 +10,7 @@ so the rows it never reached are selected again when the scan resumes.
 
 import enum
 import logging
+import mimetypes
 import os
 import sqlite3
 import time
@@ -66,6 +67,7 @@ from app.assets.services.file_utils import (
     get_mtime_ns,
     is_visible,
     list_files_recursively,
+    safe_stat,
     walk_listings,
 )
 from app.assets.services.gil import yield_gil
@@ -276,7 +278,7 @@ def observe_references_on_filesystem(
         if progress is not None:
             progress.files_statted += 1
         try:
-            stat_result = os.stat(path, follow_symlinks=True)
+            stat_result = safe_stat(path, follow_symlinks=True)
         except (FileNotFoundError, NotADirectoryError):
             observations.append(_ReferenceObservation(content_id, size_bytes, mtime_ns, None))
         except PermissionError as e:
@@ -541,7 +543,7 @@ def _is_gone(path: str) -> bool:
     """True only when stat says the path does not exist. Any other error (permissions,
     I/O) leaves it undecided, and the row stays live, as the per-row stat left it."""
     try:
-        os.stat(path)
+        safe_stat(path)
     except (FileNotFoundError, NotADirectoryError):
         return True
     except OSError:
@@ -644,7 +646,7 @@ def build_asset_specs(
         if progress is not None:
             progress.files_statted += 1
         try:
-            stat_p = os.stat(abs_p, follow_symlinks=True)
+            stat_p = safe_stat(abs_p, follow_symlinks=True)
         except FileNotFoundError:
             continue
         except OSError as e:
@@ -683,7 +685,11 @@ def build_asset_specs(
                 relative_filename=rel_fname,
             )
 
-        mime_type = metadata.content_type if metadata else None
+        mime_type = (
+            metadata.content_type
+            if metadata
+            else (mimetypes.guess_type(abs_p, strict=False)[0] if is_safe_mode() else None)
+        )
         specs.append(
             {
                 "abs_path": abs_p,
@@ -733,7 +739,7 @@ def observe_asset_specs(
         if progress is not None:
             progress.files_statted += 1
         try:
-            stat_result = os.stat(path, follow_symlinks=True)
+            stat_result = safe_stat(path, follow_symlinks=True)
             snapshot = snapshot_hash(path) if hashing_is_enabled else None
         except FileNotFoundError:
             logging.warning("Skipping vanished asset during scan: %s", path)
@@ -976,7 +982,7 @@ def enrich_asset(
     if progress is not None:
         progress.files_statted += 1
     try:
-        stat_p = os.stat(file_path, follow_symlinks=True)
+        stat_p = safe_stat(file_path, follow_symlinks=True)
     except FileNotFoundError:
         return False
     except OSError as e:
@@ -998,14 +1004,17 @@ def enrich_asset(
     mime_type: str | None = None
     metadata = None
 
-    if extract_metadata and not is_safe_mode():
-        metadata = extract_file_metadata(
-            file_path,
-            stat_result=stat_p,
-            relative_filename=rel_fname,
-        )
-        if metadata:
-            mime_type = metadata.content_type
+    if extract_metadata:
+        if is_safe_mode():
+            mime_type = mimetypes.guess_type(file_path, strict=False)[0]
+        else:
+            metadata = extract_file_metadata(
+                file_path,
+                stat_result=stat_p,
+                relative_filename=rel_fname,
+            )
+            if metadata:
+                mime_type = metadata.content_type
 
     content = session.get(AssetContent, content_id)
 
@@ -1061,7 +1070,15 @@ def enrich_asset(
         )
         return False
 
-    if extract_metadata and metadata and not is_safe_mode():
+    safe_meta_updated = False
+    if extract_metadata and is_safe_mode():
+        system_metadata: dict[str, object] = {"content_type": mime_type} if mime_type else {}
+        dims = extract_media_metadata(file_path, mime_type=mime_type)
+        if dims:
+            system_metadata.update(dims)
+        record.system_metadata = {**(record.system_metadata or {}), **system_metadata}
+        safe_meta_updated = True
+    elif extract_metadata and metadata:
         system_metadata = metadata.to_user_metadata()
         dims = extract_media_metadata(file_path, mime_type=mime_type)
         if dims:
@@ -1077,7 +1094,7 @@ def enrich_asset(
 
     if hash_requested and stored_hash is None:
         return False
-    return stored_hash is not None or metadata is not None or mime_type is not None
+    return stored_hash is not None or metadata is not None or mime_type is not None or safe_meta_updated
 
 
 def enrich_assets_batch(

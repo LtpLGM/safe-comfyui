@@ -89,7 +89,7 @@ def _store_and_link(parent_id: str, webp: bytes, width: int, height: int) -> str
         if is_safe_mode():
             encrypted_store.makedirs(directory, exist_ok=True)
             encrypted_store.write_bytes(path, webp)
-            mtime_ns = int(encrypted_store.getmtime(path) * 1_000_000_000)
+            mtime_ns = encrypted_store.getmtime_ns(path)
         else:
             os.makedirs(directory, exist_ok=True)
             with open(path, "wb") as f:

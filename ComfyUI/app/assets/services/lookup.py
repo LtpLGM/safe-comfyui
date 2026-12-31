@@ -34,7 +34,7 @@ def _stat_consistent(content: AssetContent) -> bool:
     if is_safe_mode():
         try:
             size_bytes = encrypted_store.getsize(content.path)
-            mtime_ns = int(encrypted_store.getmtime(content.path) * 1_000_000_000)
+            mtime_ns = encrypted_store.getmtime_ns(content.path)
         except (FileNotFoundError, OSError):
             return False
         if content.mtime_ns is not None and mtime_ns != content.mtime_ns:

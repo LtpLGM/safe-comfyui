@@ -23,7 +23,7 @@ from app.assets.database.queries.records import (
     unset_content_missing,
 )
 from app.assets.helpers import path_prefix_matcher, sql_path_under_prefix_batches, to_stored_hash
-from app.assets.services.file_utils import get_mtime_ns
+from app.assets.services.file_utils import get_mtime_ns, safe_stat
 from app.assets.services.path_utils import compute_loader_path, get_name_and_tags_from_asset_path
 from app.assets.services.snapshot_hash import snapshot_hash
 
@@ -225,7 +225,7 @@ def drain_pending_verifications(session: Session, limit: int | None = None) -> i
             continue
         loaded = (content.hash, content.size_bytes, content.mtime_ns)
         try:
-            os.stat(content.path, follow_symlinks=True)
+            safe_stat(content.path, follow_symlinks=True)
         except FileNotFoundError:
             mark_content_missing(session, content.id)
             processed += 1

@@ -133,6 +133,56 @@ _BENIGN_WORKFLOW_STRINGS = frozenset({
     "ComfyUI",
 })
 
+# Output/file reference keys that identify generated artifacts or media paths and must never be mangled
+# when scrubbing output_ui / history outputs.
+_PROTECTED_OUTPUT_REF_KEYS = frozenset({
+    "filename",
+    "subfolder",
+    "type",
+    "format",
+    "id",
+    "preview_id",
+    "hash",
+    "asset_hash",
+    "mime_type",
+    "content_type",
+    "kind",
+})
+
+# Workflow node types whose widgets_values hold file/path prefixes or selectors rather than prompts.
+_NON_PROMPT_WORKFLOW_NODE_TYPES = frozenset({
+    "SaveImage",
+    "PreviewImage",
+    "SaveAnimatedWEBP",
+    "SaveAnimatedPNG",
+    "SaveVideo",
+    "SaveWEBM",
+    "SaveAudio",
+    "SaveAudioMP3",
+    "SaveAudioOpus",
+    "SaveLatent",
+    "LoadImage",
+    "LoadImageMask",
+    "LoadImageOutput",
+    "LoadVideo",
+    "LoadAudio",
+    "LoadLatent",
+    "Load3D",
+    "Load3DAnimation",
+    "CheckpointLoaderSimple",
+    "CheckpointLoader",
+    "LoraLoader",
+    "LoraLoaderModelOnly",
+    "VAELoader",
+    "CLIPLoader",
+    "DualCLIPLoader",
+    "UNETLoader",
+    "ControlNetLoader",
+    "UpscaleModelLoader",
+})
+
+_ANNOTATED_SUFFIX_RE = re.compile(r"\s*\[(input|output|temp)\]\s*$", flags=re.IGNORECASE)
+
 _CLAUSE_SPLIT_RE = re.compile(r"[\r\n,;]+")
 
 
@@ -153,7 +203,12 @@ def _looks_like_non_secret_selector(val: str) -> bool:
         return True
     if stripped in _BENIGN_WORKFLOW_STRINGS:
         return True
-    lower = stripped.lower()
+    if stripped.lower().startswith("blake3:"):
+        return True
+    base = _ANNOTATED_SUFFIX_RE.sub("", stripped).strip()
+    if base in _BENIGN_WORKFLOW_STRINGS:
+        return True
+    lower = base.lower()
     if lower.endswith(_NON_SECRET_EXTENSIONS) and "\n" not in stripped:
         return True
     return False
@@ -265,8 +320,10 @@ class PromptRedactor:
 
         # Workflow node object
         if "widgets_values" in obj and isinstance(obj["widgets_values"], list):
-            for item in obj["widgets_values"]:
-                self._extract_from_extra_locked(item, in_widgets=True)
+            node_type = obj.get("type")
+            if node_type not in _NON_PROMPT_WORKFLOW_NODE_TYPES:
+                for item in obj["widgets_values"]:
+                    self._extract_from_extra_locked(item, in_widgets=True)
             # Also check any explicit prompt/extra keys without touching type/slots
             for k, v in obj.items():
                 if k in (
@@ -410,6 +467,10 @@ class PromptRedactor:
         is_workflow_node = "widgets_values" in obj and "type" in obj
         for k, v in obj.items():
             if k == "class_type":
+                out[k] = v
+                continue
+
+            if not redact_prompt_inputs and k in _PROTECTED_OUTPUT_REF_KEYS and isinstance(v, str):
                 out[k] = v
                 continue
 

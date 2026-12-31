@@ -78,12 +78,14 @@ def test_scfs_disk_ciphertext_and_tamper_detection(tmp_path: Path):
     with pytest.raises(ValueError, match="authentication failed"):
         store.read_bytes(target)
 
-    # Protected dir refuses unencrypted plaintext when safe mode is active
+    # Protected dir transparently accepts imported plaintext by default in safe mode,
+    # while still refusing plaintext when allow_plaintext=False is explicitly requested
     safe_comfyui.configure(enabled=True)
     plain_file = tmp_path / "protected" / "unencrypted.txt"
     plain_file.write_bytes(b"plaintext")
+    assert store.read_bytes(plain_file) == b"plaintext"
     with pytest.raises(ValueError, match="Refusing to read unencrypted"):
-        store.read_bytes(plain_file)
+        store.read_bytes(plain_file, allow_plaintext=False)
 
 
 def test_scfs_memory_mode_zero_disk_writes(tmp_path: Path):
@@ -334,6 +336,97 @@ async def test_user_manager_and_app_settings_encrypted_on_disk(isolated_comfy_di
             raw = path.read_bytes()
             assert is_scfs_file(str(path)), f"Unencrypted user file on disk: {path}"
             assert CANARY_PROMPT.encode("utf-8") not in raw
+
+
+@pytest.mark.asyncio
+async def test_imported_unencrypted_and_encrypted_workflows_and_data_load_cleanly(isolated_comfy_dirs):
+    """v0.2.3 regression: imported unencrypted workflows/settings/inputs must load alongside SCFS-encrypted ones."""
+    from app.assets.services.snapshot_hash import snapshot_hash
+
+    safe_comfyui.configure(enabled=True, io_mode="encrypted", memory_temp=True)
+
+    user_default_dir = isolated_comfy_dirs["user"] / "default"
+    workflows_dir = user_default_dir / "workflows"
+    workflows_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Drop an unencrypted workflow JSON directly on disk (simulating user import)
+    plain_wf_payload = {"nodes": [{"id": 1, "type": "EmptyLatentImage", "widgets_values": [512, 512, 1]}]}
+    plain_wf_path = workflows_dir / "imported_plain.json"
+    plain_wf_path.write_text(json.dumps(plain_wf_payload), encoding="utf-8")
+    assert not is_scfs_file(str(plain_wf_path))
+
+    # 2. Drop an SCFS-encrypted workflow JSON on disk
+    enc_wf_payload = {"nodes": [{"id": 2, "type": "CLIPTextEncode", "widgets_values": ["encrypted_flow"]}]}
+    enc_wf_path = workflows_dir / "imported_encrypted.json"
+    encrypted_store.write_json(enc_wf_path, enc_wf_payload)
+    assert is_scfs_file(str(enc_wf_path))
+
+    # 3. Drop a tampered SCFS workflow JSON on disk (must still fail safely with 404)
+    tampered_wf_path = workflows_dir / "tampered_encrypted.json"
+    tampered_bytes = bytearray(enc_wf_path.read_bytes())
+    tampered_bytes[-1] ^= 0xFF
+    tampered_wf_path.write_bytes(bytes(tampered_bytes))
+
+    # 4. Drop an unencrypted comfy.settings.json directly on disk
+    plain_settings_path = user_default_dir / "comfy.settings.json"
+    plain_settings_path.write_text(json.dumps({"Comfy.Locale": "zh"}), encoding="utf-8")
+
+    um = user_manager_mod.UserManager()
+    app = web.Application()
+    routes = web.RouteTableDef()
+    um.add_routes(routes)
+    app.add_routes(routes)
+
+    async with TestClient(TestServer(app)) as client:
+        # Both workflows are listed
+        list_resp = await client.get("/userdata?dir=workflows")
+        assert list_resp.status == 200
+        listed = await list_resp.json()
+        assert "imported_plain.json" in listed
+        assert "imported_encrypted.json" in listed
+
+        # Unencrypted workflow loads with 200 (previously 404)
+        plain_resp = await client.get("/userdata/workflows%2Fimported_plain.json")
+        assert plain_resp.status == 200
+        assert await plain_resp.json() == plain_wf_payload
+
+        # Encrypted workflow also loads with 200
+        enc_resp = await client.get("/userdata/workflows%2Fimported_encrypted.json")
+        assert enc_resp.status == 200
+        assert await enc_resp.json() == enc_wf_payload
+
+        # Tampered SCFS workflow still returns 404
+        tampered_resp = await client.get("/userdata/workflows%2Ftampered_encrypted.json")
+        assert tampered_resp.status == 404
+
+        # Unencrypted settings file loads cleanly
+        settings_resp = await client.get("/settings")
+        assert settings_resp.status == 200
+        assert (await settings_resp.json())["Comfy.Locale"] == "zh"
+
+        # Re-saving the imported workflow through ComfyUI encrypts it on disk
+        updated_wf = {"nodes": [{"id": 1, "type": "EmptyLatentImage", "widgets_values": [768, 768, 1]}]}
+        save_resp = await client.post("/userdata/workflows%2Fimported_plain.json", json=updated_wf)
+        assert save_resp.status == 200
+        assert is_scfs_file(str(plain_wf_path))
+        reload_resp = await client.get("/userdata/workflows%2Fimported_plain.json")
+        assert reload_resp.status == 200
+        assert await reload_resp.json() == updated_wf
+
+    # 5. Unencrypted imported PNG in input/ loads via LoadImage & hashes via snapshot_hash
+    plain_png_bytes = make_png_bytes(16, 16, (10, 20, 30))
+    plain_in_png = isolated_comfy_dirs["input"] / "imported_plain_img.png"
+    plain_in_png.write_bytes(plain_png_bytes)
+    assert not is_scfs_file(str(plain_in_png))
+
+    img_loader = nodes.LoadImage()
+    img_out, _ = img_loader.load_image("imported_plain_img.png")
+    assert tuple(img_out.shape) == (1, 16, 16, 3)
+    assert img_loader.IS_CHANGED("imported_plain_img.png")
+
+    snap_res = snapshot_hash(str(plain_in_png))
+    assert snap_res is not None
+    assert snap_res[1].st_size == len(plain_png_bytes)
 
 
 def test_database_url_forced_to_memory_in_safe_mode(isolated_comfy_dirs, monkeypatch: pytest.MonkeyPatch):

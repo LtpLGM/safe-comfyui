@@ -21,6 +21,7 @@ from app.assets import mode as _mode
 from app.assets.database.models import AssetContent, AssetSystemState
 from app.assets.database.queries.records import create_content, create_record, mark_content_missing
 from app.assets.helpers import to_stored_hash
+from app.assets.services.file_utils import safe_stat
 from app.assets.services.path_utils import compute_loader_path, get_name_and_tags_from_asset_path
 from app.assets.services.snapshot_hash import snapshot_hash
 
@@ -134,7 +135,7 @@ def drain_transition_queue(session: Session) -> None:
         if snapshot is None:
             # snapshot_hash returns None for vanished and unstable files; stat distinguishes them.
             try:
-                os.stat(path)
+                safe_stat(path)
             except FileNotFoundError:
                 gone = session.scalars(
                     select(AssetContent).where(

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Final, Protocol
 
 from app.assets.event_log import emit, error_kind, error_type
+from app.assets.services.file_utils import safe_stat
 from app.assets.services.path_utils import compute_loader_path, get_name_and_tags_from_asset_path
 
 if TYPE_CHECKING:
@@ -66,7 +67,7 @@ def _two_stat_admit(
         if counter is not None:
             counter.files_statted += 1
         try:
-            second_stat = os.stat(path)
+            second_stat = safe_stat(path)
         except FileNotFoundError:
             continue
         if (second_stat.st_mtime_ns, second_stat.st_size) == (first_stat.st_mtime_ns, first_stat.st_size):
@@ -96,7 +97,7 @@ def tick_watch_list(progress: _ScanProgress | None = None) -> None:
             try:
                 if progress is not None:
                     progress.files_statted += 1
-                current = os.stat(entry.path)
+                current = safe_stat(entry.path)
             except OSError as exc:
                 logging.warning("Dropping watched asset after stat failed: %s", entry.path)
                 emit(

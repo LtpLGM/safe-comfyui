@@ -1,7 +1,51 @@
 import os
-from typing import Callable, NamedTuple, Protocol
+from typing import Any, Callable, NamedTuple, Protocol
 
 from app.assets.services.gil import yield_gil
+from safe_comfyui import is_safe_mode
+from safe_comfyui.encrypted_store import encrypted_store
+
+
+class SafeStat:
+    """Stat-compatible record for SCFS/memory-backed files using plaintext size and exact mtime_ns."""
+
+    __slots__ = ("st_size", "st_mtime_ns", "st_ctime_ns", "st_mtime", "st_ctime", "st_dev", "st_ino")
+
+    def __init__(
+        self,
+        size_bytes: int,
+        mtime_ns: int,
+        *,
+        ctime_ns: int | None = None,
+        dev: int = 0,
+        ino: int = 0,
+    ) -> None:
+        self.st_size = int(size_bytes)
+        self.st_mtime_ns = int(mtime_ns)
+        self.st_ctime_ns = int(mtime_ns if ctime_ns is None else ctime_ns)
+        self.st_mtime = self.st_mtime_ns / 1_000_000_000
+        self.st_ctime = self.st_ctime_ns / 1_000_000_000
+        self.st_dev = int(dev)
+        self.st_ino = int(ino)
+
+
+def safe_stat(path: str, follow_symlinks: bool = True) -> os.stat_result | SafeStat:
+    """Return os.stat in normal mode, or plaintext-size + exact-mtime_ns SafeStat in safe mode."""
+    if not is_safe_mode():
+        return os.stat(path, follow_symlinks=follow_symlinks)
+    if encrypted_store.is_in_memory(path):
+        size_bytes = encrypted_store.getsize(path)
+        mtime_ns = encrypted_store.getmtime_ns(path)
+        return SafeStat(size_bytes, mtime_ns)
+    st = os.stat(path, follow_symlinks=follow_symlinks)
+    size_bytes = encrypted_store.getsize(path)
+    return SafeStat(
+        size_bytes,
+        st.st_mtime_ns,
+        ctime_ns=st.st_ctime_ns,
+        dev=st.st_dev,
+        ino=st.st_ino,
+    )
 
 # Longer run window for output rescans: they repeat after prompts, so pausing every
 # 2ms would add up to a much slower rescan.
@@ -21,7 +65,7 @@ def get_mtime_ns(stat_result: os.stat_result) -> int:
 
 def get_size_and_mtime_ns(path: str, follow_symlinks: bool = True) -> tuple[int, int]:
     """Get file size in bytes and mtime in nanoseconds."""
-    st = os.stat(path, follow_symlinks=follow_symlinks)
+    st = safe_stat(path, follow_symlinks=follow_symlinks)
     return st.st_size, get_mtime_ns(st)
 
 
@@ -65,6 +109,40 @@ def list_files_recursively(
     """
     out: list[str] = []
     base_abs = os.path.abspath(base_dir)
+    if is_safe_mode():
+        if not encrypted_store.isdir(base_abs):
+            return out
+        seen_dirs_safe: set[str] = set()
+        stack: list[str] = [base_abs]
+        while stack:
+            if should_stop is not None and should_stop():
+                break
+            dirpath = stack.pop()
+            norm_dir = (
+                os.path.normcase(os.path.realpath(dirpath))
+                if os.path.isdir(dirpath)
+                else os.path.normcase(os.path.abspath(dirpath))
+            )
+            if norm_dir in seen_dirs_safe:
+                continue
+            seen_dirs_safe.add(norm_dir)
+            if counter is not None:
+                counter.dirs_listed += 1
+            try:
+                entries = encrypted_store.listdir(dirpath)
+            except OSError:
+                continue
+            subdirs_safe: list[str] = []
+            for name in entries:
+                if not is_visible(name) or name.endswith(".scfs.tmp"):
+                    continue
+                child = os.path.abspath(os.path.join(dirpath, name))
+                if encrypted_store.isdir(child):
+                    subdirs_safe.append(child)
+                elif encrypted_store.isfile(child):
+                    out.append(child)
+            stack.extend(reversed(subdirs_safe))
+        return out
     if not os.path.isdir(base_abs):
         return out
     # Track seen real directory identities to prevent circular symlink loops
@@ -137,6 +215,43 @@ def walk_listings(base_dir: str) -> ListingWalk:
     """
     files: list[str] = []
     listings: DirListings = {}
+    if is_safe_mode():
+        seen_dirs_safe: set[str] = set()
+        stack = [os.path.abspath(base_dir)]
+        while stack:
+            yield_gil(run=RESCAN_YIELD_RUN)
+            dirpath = stack.pop()
+            if not encrypted_store.isdir(dirpath):
+                continue
+            norm_dir = (
+                os.path.normcase(os.path.realpath(dirpath))
+                if os.path.isdir(dirpath)
+                else os.path.normcase(os.path.abspath(dirpath))
+            )
+            if norm_dir in seen_dirs_safe:
+                continue
+            try:
+                entries = encrypted_store.listdir(dirpath)
+            except OSError:
+                continue
+            seen_dirs_safe.add(norm_dir)
+            names: list[str] = []
+            subdirs: list[str] = []
+            for entry_name in entries:
+                yield_gil(run=RESCAN_YIELD_RUN)
+                if not is_visible(entry_name) or entry_name.endswith(".scfs.tmp"):
+                    continue
+                child = os.path.join(dirpath, entry_name)
+                if encrypted_store.isdir(child):
+                    subdirs.append(entry_name)
+                elif encrypted_store.isfile(child):
+                    names.append(entry_name)
+            listings[dirpath] = (names, subdirs)
+            for name in names:
+                yield_gil(run=RESCAN_YIELD_RUN)
+                files.append(os.path.abspath(os.path.join(dirpath, name)))
+            stack.extend(os.path.join(dirpath, name) for name in reversed(subdirs))
+        return ListingWalk(files, listings, len(listings))
     # No isdir() precheck, so each directory costs exactly one stat: a root that is
     # missing or not a directory fails its stat or scandir below and yields nothing.
     seen_dirs: set[tuple[int, int]] = set()

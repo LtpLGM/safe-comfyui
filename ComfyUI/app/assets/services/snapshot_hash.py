@@ -11,6 +11,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from app.assets.services.file_utils import SafeStat, safe_stat
+from safe_comfyui import is_safe_mode
+from safe_comfyui.encrypted_store import encrypted_store, is_scfs_file
+
 try:
     from blake3 import blake3
 except ImportError as error:
@@ -39,12 +43,32 @@ def _snapshot(stat_result: os.stat_result) -> _Snapshot:
 
 def snapshot_hash(
     path: str, chunk_size: int = 8 * 1024 * 1024
-) -> tuple[str, os.stat_result] | None:
+) -> tuple[str, os.stat_result | SafeStat] | None:
     if blake3 is None:
         raise ModuleNotFoundError(
             f"blake3 is required for asset hashing but could not be imported: "
             f"{_BLAKE3_IMPORT_ERROR}"
         ) from _BLAKE3_IMPORT_ERROR
+    if is_safe_mode() and (
+        encrypted_store.is_in_memory(path)
+        or encrypted_store.is_protected_path(path)
+        or is_scfs_file(path)
+    ):
+        try:
+            pre = safe_stat(path)
+            raw = encrypted_store.read_bytes(path)
+            post = safe_stat(path)
+        except FileNotFoundError:
+            return None
+        if (pre.st_mtime_ns, pre.st_size) != (post.st_mtime_ns, post.st_size):
+            return None
+        return blake3(raw).hexdigest(), SafeStat(
+            len(raw),
+            post.st_mtime_ns,
+            ctime_ns=post.st_ctime_ns,
+            dev=post.st_dev,
+            ino=post.st_ino,
+        )
     try:
         pre_stat = _snapshot(os.stat(path))
         hasher = blake3()

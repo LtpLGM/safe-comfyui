@@ -38,9 +38,54 @@ CRYPTO_SCRIPT = WORKSPACE_ROOT / "scripts" / "safe_crypto.py"
 
 
 def test_version_and_default_passphrase():
-    assert safe_comfyui.__version__ == "0.2.1"
+    import comfyui_version
+
+    assert safe_comfyui.__version__ == "0.3.0"
+    assert safe_comfyui.get_comfyui_version() == comfyui_version.__version__
+    assert safe_comfyui.__version__ in safe_comfyui.format_version_banner()
+    assert comfyui_version.__version__ in safe_comfyui.format_version_banner()
     assert DEFAULT_SAFE_PASSPHRASE == "114514"
     assert DEFAULT_WEIGHT_PASSPHRASE == "114514"
+
+    proc = subprocess.run(
+        [sys.executable, str(COMFY_ROOT / "main.py"), "--safe-version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert f"Safe-ComfyUI {safe_comfyui.__version__}" in proc.stdout
+    assert f"ComfyUI {comfyui_version.__version__}" in proc.stdout
+
+
+@pytest.mark.asyncio
+async def test_web_ui_and_system_stats_display_both_versions(isolated_comfy_dirs):
+    """GET / and GET /system_stats must explicitly expose both ComfyUI and Safe-ComfyUI versions."""
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    from app.assets.manager import NoAssets
+    from comfy.cli_args import args as comfy_args
+    import comfyui_version
+    import server as server_mod
+
+    safe_comfyui.configure(enabled=True, io_mode="encrypted", memory_temp=True)
+    ps = server_mod.PromptServer(asyncio.get_running_loop(), NoAssets(comfy_args))
+    ps.add_routes()
+
+    async with TestClient(TestServer(ps.app)) as client:
+        stats_resp = await client.get("/system_stats")
+        assert stats_resp.status == 200
+        stats = await stats_resp.json()
+        assert stats["system"]["comfyui_version"] == comfyui_version.__version__
+        assert stats["system"]["safe_comfyui_version"] == safe_comfyui.__version__
+
+        root_resp = await client.get("/")
+        assert root_resp.status == 200
+        html = await root_resp.text()
+        assert f"<title>Safe-ComfyUI v{safe_comfyui.__version__} | ComfyUI v{comfyui_version.__version__}</title>" in html
+        assert 'id="safe-comfyui-version-badge"' in html
+        assert f"Safe-ComfyUI v{safe_comfyui.__version__}" in html
+        assert f"ComfyUI v{comfyui_version.__version__}" in html
 
 
 def test_cross_restart_workflow_and_output_persistence(tmp_path: Path):

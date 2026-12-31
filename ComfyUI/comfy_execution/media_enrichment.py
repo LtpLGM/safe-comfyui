@@ -44,6 +44,12 @@ def resolve_output_entry_path(entry) -> str | None:
     except ValueError:
         logging.warning("Output entry path escapes base directory: %s", filename)
         return None
+    import safe_comfyui
+    if safe_comfyui.is_safe_mode():
+        from safe_comfyui.encrypted_store import encrypted_store
+        if not encrypted_store.isfile(real_path):
+            return None
+        return real_path
     if not os.path.isfile(real_path):
         return None
     return real_path

@@ -36,6 +36,12 @@ def _resolve_output_path(entry: dict) -> str | None:
             return None
     except ValueError:
         return None
+    import safe_comfyui
+    if safe_comfyui.is_safe_mode():
+        from safe_comfyui.encrypted_store import encrypted_store
+        if not encrypted_store.isfile(abs_path):
+            return None
+        return abs_path
     if not os.path.isfile(abs_path):
         return None
     return abs_path

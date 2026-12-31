@@ -274,13 +274,13 @@ class EncryptedFileStore:
         self._mode_override = mode
         self._memory_temp_override = memory_temp
         self._lock = threading.RLock()
-        # norm_path -> (orig_basename, scfs_envelope_bytes, mtime_float)
-        self._mem_blobs: dict[str, tuple[str, bytes, float]] = {}
+        # norm_path -> (orig_basename, scfs_envelope_bytes, mtime_ns_int)
+        self._mem_blobs: dict[str, tuple[str, bytes, int]] = {}
         # norm_dir -> orig_dirname
         self._mem_dirs: dict[str, str] = {}
         # Normalized directory prefixes that ALWAYS stay in RAM when memory_temp is True
         self._memory_prefixes: list[str] = []
-        # Normalized protected directories where plaintext files on disk are rejected in safe mode
+        # Normalized protected directories managed by the encrypted store (writes are encrypted; reads accept both SCFS and imported plaintext)
         self._protected_dirs: list[str] = []
 
     def _effective_mode(self) -> Literal["encrypted", "memory"]:
@@ -381,7 +381,7 @@ class EncryptedFileStore:
         with self._lock:
             if self._is_memory_path_locked(norm):
                 self._ensure_mem_parents_locked(orig_abs)
-                self._mem_blobs[norm] = (os.path.basename(orig_abs), envelope, time.time())
+                self._mem_blobs[norm] = (os.path.basename(orig_abs), envelope, time.time_ns())
                 return
 
         parent = os.path.dirname(orig_abs)
@@ -407,7 +407,7 @@ class EncryptedFileStore:
         *,
         allow_plaintext: bool | None = None,
     ) -> bytes:
-        """Read and decrypt bytes from RAM store or disk SCFS file."""
+        """Read and decrypt bytes from RAM store or disk (supports both SCFS ciphertext and plaintext)."""
         orig_abs = os.path.abspath(os.fspath(path))
         norm = os.path.normcase(orig_abs)
 
@@ -415,7 +415,6 @@ class EncryptedFileStore:
             mem_entry = self._mem_blobs.get(norm)
             if mem_entry is not None:
                 return self.decrypt_bytes(mem_entry[1])
-            is_protected = self._is_protected_path_locked(norm)
 
         with open(orig_abs, "rb") as fh:
             raw = fh.read()
@@ -423,10 +422,8 @@ class EncryptedFileStore:
         if len(raw) >= 4 and raw[:4] == SCFS_MAGIC:
             return self.decrypt_bytes(raw)
 
-        if allow_plaintext is True:
-            return raw
-        if allow_plaintext is False or (is_protected and is_safe_mode()):
-            raise ValueError(f"Refusing to read unencrypted file in protected directory: {orig_abs}")
+        if allow_plaintext is False:
+            raise ValueError(f"Refusing to read unencrypted file: {orig_abs}")
         return raw
 
     def is_in_memory(self, path: os.PathLike | str) -> bool:
@@ -482,13 +479,24 @@ class EncryptedFileStore:
             return max(0, size - SCFS_OVERHEAD)
         return size
 
-    def getmtime(self, path: os.PathLike | str) -> float:
+    def getmtime_ns(self, path: os.PathLike | str) -> int:
         orig_abs = os.path.abspath(os.fspath(path))
         norm = os.path.normcase(orig_abs)
         with self._lock:
             mem_entry = self._mem_blobs.get(norm)
             if mem_entry is not None:
                 return mem_entry[2]
+            if norm in self._mem_dirs:
+                return time.time_ns()
+        return os.stat(orig_abs, follow_symlinks=True).st_mtime_ns
+
+    def getmtime(self, path: os.PathLike | str) -> float:
+        orig_abs = os.path.abspath(os.fspath(path))
+        norm = os.path.normcase(orig_abs)
+        with self._lock:
+            mem_entry = self._mem_blobs.get(norm)
+            if mem_entry is not None:
+                return mem_entry[2] / 1_000_000_000
             if norm in self._mem_dirs:
                 return time.time()
         return os.path.getmtime(orig_abs)

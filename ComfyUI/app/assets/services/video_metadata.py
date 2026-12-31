@@ -6,8 +6,12 @@ metadata dict suitable for merging into ``AssetReference.system_metadata``.
 """
 from __future__ import annotations
 
+import io
 import logging
 from typing import Any
+
+from safe_comfyui import is_safe_mode
+from safe_comfyui.encrypted_store import encrypted_store
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +44,8 @@ def extract_video_metadata(
         return None
 
     try:
-        with av.open(file_path) as container:
+        source = io.BytesIO(encrypted_store.read_bytes(file_path)) if is_safe_mode() else file_path
+        with av.open(source) as container:
             stream = next(
                 (s for s in container.streams if s.type == "video"), None
             )

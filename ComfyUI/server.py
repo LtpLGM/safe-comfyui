@@ -481,11 +481,38 @@ class PromptServer():
 
         @routes.get("/")
         async def get_root(request):
-            response = web.FileResponse(os.path.join(self.web_root, "index.html"))
-            response.headers['Cache-Control'] = 'no-store, must-revalidate'
-            response.headers["Pragma"] = "no-cache"
-            response.headers["Expires"] = "0"
-            return response
+            index_path = os.path.join(self.web_root, "index.html")
+            cache_headers = {
+                "Cache-Control": "no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            }
+            try:
+                with open(index_path, "r", encoding="utf-8") as fh:
+                    html_doc = fh.read()
+            except OSError:
+                response = web.FileResponse(index_path)
+                response.headers.update(cache_headers)
+                return response
+
+            safe_ver = safe_comfyui.__version__
+            comfy_ver = __version__
+            title_text = f"Safe-ComfyUI v{safe_ver} | ComfyUI v{comfy_ver}"
+            badge_html = (
+                '<div id="safe-comfyui-version-badge" '
+                'style="position:fixed;left:50%;bottom:6px;transform:translateX(-50%);'
+                'z-index:1000;pointer-events:none;user-select:none;padding:2px 8px;'
+                'border-radius:999px;background:rgba(20,20,22,0.72);'
+                'border:1px solid rgba(255,255,255,0.14);color:rgba(255,255,255,0.78);'
+                'font:11px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
+                'letter-spacing:0.02em;backdrop-filter:blur(4px);">'
+                f"Safe-ComfyUI v{safe_ver} &middot; ComfyUI v{comfy_ver}</div>"
+            )
+            if "<title>ComfyUI</title>" in html_doc:
+                html_doc = html_doc.replace("<title>ComfyUI</title>", f"<title>{title_text}</title>", 1)
+            if "</body>" in html_doc:
+                html_doc = html_doc.replace("</body>", f"{badge_html}</body>", 1)
+            return web.Response(text=html_doc, content_type="text/html", charset="utf-8", headers=cache_headers)
 
         @routes.get("/embeddings")
         def get_embeddings(request):
@@ -975,6 +1002,7 @@ class PromptServer():
                     "ram_total": ram_total,
                     "ram_free": ram_free,
                     "comfyui_version": __version__,
+                    "safe_comfyui_version": safe_comfyui.__version__,
                     "required_frontend_version": required_frontend_version,
                     "installed_templates_version": installed_templates_version,
                     "required_templates_version": required_templates_version,

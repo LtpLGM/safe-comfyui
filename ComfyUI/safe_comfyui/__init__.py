@@ -10,7 +10,22 @@ from typing import Any, Literal
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
+
+
+def get_comfyui_version() -> str:
+    """Return the underlying upstream ComfyUI version string."""
+    try:
+        import comfyui_version
+
+        return str(comfyui_version.__version__)
+    except Exception:
+        return "unknown"
+
+
+def format_version_banner() -> str:
+    """Format a human-readable banner showing both Safe-ComfyUI and upstream ComfyUI versions."""
+    return f"Safe-ComfyUI {__version__} (ComfyUI {get_comfyui_version()})"
 
 DEFAULT_SAFE_PASSPHRASE = "114514"
 _STATIC_KDF_SALT = b"Safe-ComfyUI-static-salt-v1"
@@ -184,6 +199,8 @@ def reset_config() -> None:
 
 __all__ = [
     "__version__",
+    "get_comfyui_version",
+    "format_version_banner",
     "DEFAULT_SAFE_PASSPHRASE",
     "SCFS_KEY_DOMAIN",
     "SCLG_KEY_DOMAIN",

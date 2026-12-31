@@ -29,7 +29,7 @@ from app.assets.database.queries.records import (
     mark_content_missing,
 )
 from app.assets.helpers import normalize_tags, to_stored_hash
-from app.assets.services.file_utils import get_mtime_ns, get_size_and_mtime_ns
+from app.assets.services.file_utils import SafeStat, get_mtime_ns, get_size_and_mtime_ns, safe_stat
 from app.assets.services.lookup import (
     claim_qualified_content,
     lookup_for_from_hash,
@@ -57,19 +57,14 @@ from safe_comfyui import is_safe_mode
 from safe_comfyui.encrypted_store import encrypted_store
 
 
-class _SafeStat:
-    def __init__(self, size_bytes: int, mtime_ns: int):
-        self.st_size = size_bytes
-        self.st_mtime_ns = mtime_ns
-        self.st_ctime_ns = mtime_ns
-        self.st_mtime = mtime_ns / 1_000_000_000
-        self.st_ctime = self.st_mtime
+_SafeStat = SafeStat
 
 
-def _safe_stat(path: str) -> _SafeStat:
-    size_bytes = encrypted_store.getsize(path)
-    mtime_ns = int(encrypted_store.getmtime(path) * 1_000_000_000)
-    return _SafeStat(size_bytes, mtime_ns)
+def _safe_stat(path: str) -> SafeStat:
+    st = safe_stat(path, follow_symlinks=True)
+    if isinstance(st, SafeStat):
+        return st
+    return SafeStat(st.st_size, st.st_mtime_ns, ctime_ns=st.st_ctime_ns, dev=st.st_dev, ino=st.st_ino)
 
 
 def _normalize_hash_input(hash_str: str) -> str:
@@ -93,7 +88,7 @@ def _extract_system_metadata_sync(
     """
     if is_safe_mode():
         system_metadata: dict[str, Any] = {"content_type": mime_type} if mime_type else {}
-        if mime_type and mime_type.startswith("image/"):
+        if mime_type and mime_type.startswith(("image/", "video/")):
             dims = extract_media_metadata(locator, mime_type=mime_type)
             if dims:
                 system_metadata.update(dims)
@@ -253,8 +248,9 @@ def _snapshot_hash_with_retry(path: str) -> tuple[str, Any]:
         from blake3 import blake3
 
         raw = encrypted_store.read_bytes(path)
+        st = _safe_stat(path)
         digest = blake3(raw).hexdigest()
-        return digest, _SafeStat(len(raw), int(encrypted_store.getmtime(path) * 1_000_000_000))
+        return digest, SafeStat(len(raw), st.st_mtime_ns, ctime_ns=st.st_ctime_ns, dev=st.st_dev, ino=st.st_ino)
     for _ in range(_UPLOAD_HASH_ATTEMPTS):
         snapshot = snapshot_hash(path)
         if snapshot is not None:
