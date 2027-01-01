@@ -1,6 +1,6 @@
 # Safe-ComfyUI 反平台审查加固说明与使用指南
 
-- **加固模块版本**：`safe_comfyui v0.4.0`
+- **加固模块版本**：`safe_comfyui v0.5.0`
 - **基线版本**：ComfyUI `0.50.0`（commit `efec4b05cdedf766eaa4cb76135dc22fc35a6a48`）
 - **内置默认对称密码**：`114514`（明文内建于程序，用于反制自动化巡查与反哈希；产物/日志/权重按不同密钥域派生，开箱即用、跨重启无缝读取）
 - **加密格式版本**：
@@ -33,7 +33,7 @@
 4. 验证版本号：
    ```bash
    python ComfyUI/main.py --safe-version
-   # 输出: Safe-ComfyUI 0.4.0 (ComfyUI 0.50.0)
+   # 输出: Safe-ComfyUI 0.5.0 (ComfyUI 0.50.0)
    ```
 
 ---
@@ -68,6 +68,7 @@
 - `ComfyUI/safe_comfyui/model_hub.py`：本地模型扫描、主远程仓库三态合并（同步/仅远端/仅本地）与双层并行下载/上传管理器
 - `ComfyUI/safe_comfyui/model_hub_routes.py`：模型仓库 HTTP API 路由
 - `ComfyUI/safe_comfyui/web/model_hub.js` & `model_hub.css`：ComfyUI 侧边栏「模型仓库」前端选项卡扩展
+- `ComfyUI/custom_nodes/ComfyUI-GGUF/`：内置安全加固版 `ComfyUI-GGUF` 插件（支持明文 `.gguf`、`SENC` 加密 `.senc` 及 `SCFS` 加密 `.gguf` 纯内存解密加载）
 - `scripts/safe_crypto.py`：一键与目录通配符批量加解密工具（支持权重/产物/工作流/日志）
 - `safe_crypto.bat`：Windows 快捷入口（双击可进入中文交互式一键菜单，也支持直接传命令行参数）
 
@@ -120,7 +121,7 @@ python ComfyUI/main.py --safe-io-mode memory --listen 0.0.0.0 --port 8188
 | `--safe-primary-repo-revision` | 默认分支 | 主远程仓库分支/Revision |
 | `--safe-download-concurrency <N>` | `3` | 多文件并发下载上限 |
 | `--safe-download-chunks <N>` | `6` | 单文件 Range 分片并行下载路数 |
-| `--safe-version` | — | 打印 `Safe-ComfyUI 0.4.0` 后退出 |
+| `--safe-version` | — | 打印 `Safe-ComfyUI 0.5.0` 后退出 |
 
 ---
 

@@ -2,6 +2,79 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
 const CSS_ID = "safe-comfyui-model-hub-css";
+const NODE_REFRESH_DEBOUNCE_MS = 250;
+
+// Track completed download tasks that have already triggered a ComfyUI node-list refresh.
+const refreshedDownloadTaskIds = new Set();
+let nodeRefreshTimer = null;
+let nodeRefreshInFlight = false;
+let nodeRefreshPending = false;
+let nodeRefreshApp = null;
+
+async function runComfyNodeModelsRefresh(appInstance) {
+  const targetApp = appInstance || app;
+  if (!targetApp) return;
+
+  const executeCmd = targetApp.extensionManager?.command?.execute;
+  if (typeof executeCmd === "function") {
+    try {
+      await executeCmd.call(
+        targetApp.extensionManager.command,
+        "Comfy.RefreshNodeDefinitions"
+      );
+      return;
+    } catch (err) {
+      console.warn("[Safe-ComfyUI] Comfy.RefreshNodeDefinitions failed, falling back:", err);
+    }
+  }
+
+  if (typeof targetApp.reloadNodeDefs === "function") {
+    await targetApp.reloadNodeDefs();
+  } else if (typeof targetApp.refreshComboInNodes === "function") {
+    await targetApp.refreshComboInNodes();
+  }
+}
+
+async function flushComfyNodeModelsRefresh() {
+  if (nodeRefreshInFlight) {
+    nodeRefreshPending = true;
+    return;
+  }
+  nodeRefreshInFlight = true;
+  try {
+    do {
+      nodeRefreshPending = false;
+      try {
+        await runComfyNodeModelsRefresh(nodeRefreshApp);
+      } catch (err) {
+        console.warn("[Safe-ComfyUI] Failed to refresh ComfyUI node model lists:", err);
+      }
+    } while (nodeRefreshPending);
+  } finally {
+    nodeRefreshInFlight = false;
+  }
+}
+
+function scheduleComfyNodeModelsRefresh(appInstance, taskId) {
+  if (taskId) {
+    if (refreshedDownloadTaskIds.has(taskId)) return;
+    refreshedDownloadTaskIds.add(taskId);
+    if (refreshedDownloadTaskIds.size > 500) {
+      const oldest = refreshedDownloadTaskIds.values().next().value;
+      if (oldest !== undefined) refreshedDownloadTaskIds.delete(oldest);
+    }
+  }
+  if (appInstance) {
+    nodeRefreshApp = appInstance;
+  }
+  if (nodeRefreshTimer) {
+    clearTimeout(nodeRefreshTimer);
+  }
+  nodeRefreshTimer = setTimeout(() => {
+    nodeRefreshTimer = null;
+    void flushComfyNodeModelsRefresh();
+  }, NODE_REFRESH_DEBOUNCE_MS);
+}
 
 function ensureStylesheet() {
   if (document.getElementById(CSS_ID)) return;
@@ -234,10 +307,15 @@ class ModelHubController {
           .map((t) => t.task_id)
       );
       this.state.transfers = data.tasks || [];
-      const newlyCompleted = this.state.transfers.some(
+      const newlyCompleted = this.state.transfers.filter(
         (t) => prevActive.has(t.task_id) && t.status === "completed"
       );
-      if (newlyCompleted) {
+      if (newlyCompleted.length > 0) {
+        for (const task of newlyCompleted) {
+          if (task.direction === "download") {
+            scheduleComfyNodeModelsRefresh(app, task.task_id);
+          }
+        }
         await this.loadLocalModels(true);
         return;
       }
@@ -1178,7 +1256,16 @@ app.registerExtension({
   name: "SafeComfyUI.ModelHub",
   async setup(appInstance) {
     ensureStylesheet();
+    nodeRefreshApp = appInstance;
     let controller = null;
+
+    // Persist globally so completed downloads refresh node dropdowns even when the sidebar tab is closed.
+    api.addEventListener("safe_comfyui.transfer_progress", (ev) => {
+      const task = ev?.detail;
+      if (task && task.direction === "download" && task.status === "completed") {
+        scheduleComfyNodeModelsRefresh(appInstance, task.task_id);
+      }
+    });
 
     appInstance.extensionManager.registerSidebarTab({
       id: "safe-comfyui-models",

@@ -29,7 +29,7 @@ from safe_comfyui import model_hub, model_hub_routes, redactor, repo_providers, 
 
 
 def test_version_and_cli_token_redaction():
-    assert safe_comfyui.__version__ == "0.4.0"
+    assert safe_comfyui.__version__ == "0.5.0"
 
     parsed = comfy.cli_args.parser.parse_args([
         "--safe-hf-token", "hf_TEST_SECRET_TOKEN_123456",
@@ -608,8 +608,15 @@ def test_path_traversal_blocked_and_web_assets_exist(isolated_comfy_dirs: dict[s
         model_hub.resolve_download_target("nonexistent_category", "model.safetensors")
 
     web_dir = Path(safe_comfyui.__file__).resolve().parent / "web"
-    assert (web_dir / "model_hub.js").is_file()
+    model_hub_js = web_dir / "model_hub.js"
+    assert model_hub_js.is_file()
     assert (web_dir / "model_hub.css").is_file()
+
+    # Completed downloads must trigger ComfyUI node definition refresh globally
+    js_text = model_hub_js.read_text(encoding="utf-8")
+    assert "Comfy.RefreshNodeDefinitions" in js_text
+    assert "reloadNodeDefs" in js_text
+    assert "scheduleComfyNodeModelsRefresh" in js_text
 
     # Verify routes register cleanly on an aiohttp RouteTableDef
     routes = web.RouteTableDef()

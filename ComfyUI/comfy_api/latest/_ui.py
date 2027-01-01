@@ -17,7 +17,7 @@ import folder_paths
 
 # used for image preview
 from comfy.cli_args import args
-from safe_comfyui import is_safe_mode
+from safe_comfyui import is_safe_mode, should_strip_metadata
 from safe_comfyui.encrypted_store import encrypted_store, strip_image_metadata_bytes
 from ._io import ComfyNode, FolderType, Image, _UIOutput
 
@@ -82,7 +82,7 @@ class ImageSaveHelper:
     @staticmethod
     def _create_png_metadata(cls: type[ComfyNode] | None) -> PngInfo | None:
         """Creates a PngInfo object with prompt and extra_pnginfo."""
-        if is_safe_mode() or args.disable_metadata or cls is None or not cls.hidden:
+        if should_strip_metadata() or args.disable_metadata or cls is None or not cls.hidden:
             return None
         metadata = PngInfo()
         if cls.hidden.prompt:
@@ -95,7 +95,7 @@ class ImageSaveHelper:
     @staticmethod
     def _create_animated_png_metadata(cls: type[ComfyNode] | None) -> PngInfo | None:
         """Creates a PngInfo object with prompt and extra_pnginfo for animated PNGs (APNG)."""
-        if is_safe_mode() or args.disable_metadata or cls is None or not cls.hidden:
+        if should_strip_metadata() or args.disable_metadata or cls is None or not cls.hidden:
             return None
         metadata = PngInfo()
         if cls.hidden.prompt:
@@ -120,7 +120,7 @@ class ImageSaveHelper:
     @staticmethod
     def _create_webp_metadata(pil_image: PILImage.Image, cls: type[ComfyNode] | None) -> PILImage.Exif:
         """Creates EXIF metadata bytes for WebP images."""
-        if is_safe_mode():
+        if should_strip_metadata():
             return PILImage.Exif()
         exif_data = pil_image.getexif()
         if args.disable_metadata or cls is None or cls.hidden is None:
@@ -155,7 +155,7 @@ class ImageSaveHelper:
             file = f"{filename_with_batch_num}_{counter:05}_.png"
             out_path = os.path.join(full_output_folder, file)
             if is_safe_mode():
-                encrypted_store.save_pil_image(img, out_path, format="PNG", compress_level=compress_level)
+                encrypted_store.save_pil_image(img, out_path, format="PNG", pnginfo=metadata, compress_level=compress_level)
             else:
                 img.save(out_path, pnginfo=metadata, compress_level=compress_level)
             results.append(SavedResult(file, subfolder, folder_type))
@@ -196,13 +196,16 @@ class ImageSaveHelper:
             pil_images[0].save(
                 buf,
                 format="PNG",
-                pnginfo=None,
+                pnginfo=None if should_strip_metadata() else metadata,
                 compress_level=compress_level,
                 save_all=True,
                 duration=int(1000.0 / fps),
                 append_images=pil_images[1:],
             )
-            encrypted_store.write_bytes(save_path, strip_image_metadata_bytes(buf.getvalue(), file))
+            raw_bytes = buf.getvalue()
+            if should_strip_metadata():
+                raw_bytes = strip_image_metadata_bytes(raw_bytes, file)
+            encrypted_store.write_bytes(save_path, raw_bytes)
         else:
             pil_images[0].save(
                 save_path,
@@ -260,12 +263,15 @@ class ImageSaveHelper:
                 save_all=True,
                 duration=int(1000.0 / fps),
                 append_images=pil_images[1:],
-                exif=b"",
+                exif=b"" if should_strip_metadata() else pil_exif,
                 lossless=lossless,
                 quality=quality,
                 method=method,
             )
-            encrypted_store.write_bytes(out_path, strip_image_metadata_bytes(buf.getvalue(), file))
+            raw_bytes = buf.getvalue()
+            if should_strip_metadata():
+                raw_bytes = strip_image_metadata_bytes(raw_bytes, file)
+            encrypted_store.write_bytes(out_path, raw_bytes)
         else:
             pil_images[0].save(
                 out_path,
@@ -325,7 +331,7 @@ class AudioSaveHelper:
         )
 
         metadata = {}
-        if not is_safe_mode() and not args.disable_metadata and cls is not None:
+        if not should_strip_metadata() and not args.disable_metadata and cls is not None:
             if cls.hidden.prompt is not None:
                 metadata["prompt"] = json.dumps(cls.hidden.prompt)
             if cls.hidden.extra_pnginfo is not None:

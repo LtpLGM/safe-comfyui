@@ -29,6 +29,7 @@ ComfyUI/models/**/*.ckpt
 ComfyUI/models/**/*.pt
 ComfyUI/models/**/*.pth
 ComfyUI/models/**/*.bin
+ComfyUI/models/**/*.gguf
 ComfyUI/models/**/*.senc
 *.senc
 
@@ -38,6 +39,7 @@ ComfyUI/models/**/*.senc
 *.plain.tmp
 *.log.tmp
 *.safetensors.tmp
+*.gguf.tmp
 
 # OS / IDE
 .DS_Store

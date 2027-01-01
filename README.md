@@ -1,6 +1,6 @@
 # Safe-ComfyUI
 
-**Safe-ComfyUI**（当前版本：`v0.4.0`）是基于官方 [ComfyUI](https://github.com/comfyanonymous/ComfyUI)（`0.50.0`）的个人隐私与存储安全加固版本，面向不可信云主机环境下的个人部署场景，提供产物密文持久化、加密日志落盘、控制台脱敏、权重反哈希对称加密、强制 HTTPS 访问，以及侧边栏多平台/Civitai 并行权重拉取与主远程仓库双向同步，同时保留完整的工作流保存、产物元数据注入与日常使用体验。
+**Safe-ComfyUI**（当前版本：`v0.5.0`）是基于官方 [ComfyUI](https://github.com/comfyanonymous/ComfyUI)（`0.50.0`）的个人隐私与存储安全加固版本，面向不可信云主机环境下的个人部署场景，提供产物密文持久化、全类型产物元数据注入、加密日志落盘、控制台脱敏、权重反哈希对称加密（支持 safetensors/torch/GGUF）、内置加固版 `ComfyUI-GGUF` 插件、强制 HTTPS 访问，以及侧边栏多平台/Civitai 并行权重拉取与主远程仓库双向同步，同时保留完整的工作流保存与日常使用体验。
 
 ---
 
@@ -18,9 +18,14 @@
 
 ---
 
-## 核心特性（v0.4.0）
+## 核心特性（v0.5.0）
 
-- **侧边栏模型仓库与多平台/Civitai 并行拉取（v0.4.0 新增）**：
+- **内置安全加固版 `ComfyUI-GGUF` 插件（v0.5.0 新增）**：
+  - 集成 `ComfyUI/custom_nodes/ComfyUI-GGUF`（`UnetLoaderGGUF`、`UnetLoaderGGUFAdvanced`、`CLIPLoaderGGUF`、`Dual/Triple/QuadrupleCLIPLoaderGGUF`），`gguf` 与 `protobuf` 已写入 `ComfyUI/requirements.txt`。
+  - 扩展 `SENC v1.0.0` 支持对 `.gguf` 权重进行流式乱序分块 ChaCha20-Poly1305 反哈希加密（`safe_crypto.py` 及侧边栏「加密上传 `.senc`」均自动适配）；`ComfyUI-GGUF` 加载器支持原生 `.gguf`、`SENC` 加密 `.senc` 与 `SCFS` 密文 `.gguf` 纯内存透明解密加载，硬盘不落明文。
+- **全产物元数据完整写入（v0.5.0 补全）**：
+  - 因磁盘产物已由 `SCFS` 加密，所有产物节点（含 V1 `SaveImage` / `SaveLatent` 及 V3 `ImageSaveHelper` / `AudioSaveHelper` 驱动的 PNG、APNG、WebP、FLAC/MP3/Opus 音频、视频、SVG、3D 等）默认完整写入 `prompt`/`workflow` 元数据，下载或解密后可直接拖回 ComfyUI 恢复工作流（亦可通过 `--safe-strip-metadata` 或 `--disable-metadata` 手动关闭）。
+- **侧边栏模型仓库与多平台/Civitai 并行拉取（v0.4.0）**：
   - 侧边栏新增「模型仓库」选项卡，按 ComfyUI 本地分类展示硬盘对应目录的全部权重（含 `.safetensors`、`.gguf`、`.ckpt`、`.senc`）。
   - 支持读取 **HuggingFace**（含自定义镜像如 `hf-mirror.com`）、**ModelScope（魔搭）**、**GitHub**、**通用 Git 平台** 以及 **Civitai（`civitai.com` / `civitai.red`）**；支持双读取模式（遍历常见权重扩展名 / 读取 `scy_models` 分类目录）与 Civitai Model/具体权重自动识别。
   - 支持**多文件并发 + 单文件 Range 分片并行下载**、右键菜单式目标目录选择，并可通过 `--safe-primary-repo` 启用主远程仓库三态同步（灰色仅远端一键下载、橘色仅本地一键原样或加密 `.senc` 上传）。

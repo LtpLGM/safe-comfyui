@@ -25,6 +25,8 @@ __format_version__ = "1.0.0"
 
 SENC_MAGIC = b"SENC"
 SENC_VERSION = (1, 0, 0)
+GGUF_MAGIC = b"GGUF"
+GGUF_CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB shuffled AEAD chunks for GGUF containers
 DEFAULT_WEIGHT_PASSPHRASE = "114514"
 KDF_SCRYPT = 1
 KDF_RAW_32B = 2
@@ -150,6 +152,41 @@ def is_senc_file(path: os.PathLike | str) -> bool:
     except OSError:
         pass
     return False
+
+
+def is_gguf_file(path: os.PathLike | str) -> bool:
+    """Return True if path has .gguf extension or begins with GGUF magic bytes."""
+    p = os.fspath(path)
+    if p.lower().endswith(".gguf"):
+        return True
+    try:
+        if os.path.isfile(p):
+            with open(p, "rb") as fh:
+                return fh.read(4) == GGUF_MAGIC
+    except OSError:
+        pass
+    return False
+
+
+def peek_senc_container_kind(
+    senc_path: os.PathLike | str,
+    passphrase: str | bytes | bytearray | None = None,
+) -> str:
+    """Decrypt only the SENC index header and return its container_kind ('state_dict' or 'gguf')."""
+    path = os.fspath(senc_path)
+    secret_bytes = resolve_weight_passphrase(passphrase, path=path)
+    kek = bytearray()
+    dek = bytearray()
+    k_hdr = bytearray()
+    try:
+        with open(path, "rb") as fh:
+            _, _, kek, dek, k_hdr, index_json_bytes = _parse_and_unwrap_header(fh, secret_bytes)
+        index_obj = json.loads(index_json_bytes.decode("utf-8"))
+        return str(index_obj.get("container_kind", "state_dict"))
+    finally:
+        _wipe_bytearray(kek)
+        _wipe_bytearray(dek)
+        _wipe_bytearray(k_hdr)
 
 
 def _derive_kek(
@@ -388,13 +425,317 @@ def encrypt_state_dict(
         _wipe_bytearray(k_enc)
 
 
+def encrypt_gguf_file(
+    src_path: os.PathLike | str,
+    dst_path: os.PathLike | str,
+    passphrase: str | bytes | bytearray | None = None,
+    *,
+    kdf_n_log2: int = 14,
+    kdf_r: int = 8,
+    kdf_p: int = 1,
+    kdf_id: int = KDF_SCRYPT,
+    chunk_size: int = GGUF_CHUNK_SIZE,
+) -> None:
+    """Stream-encrypt a GGUF model file into a shuffled-chunk SENC v1.0.0 container."""
+    src_abs = os.path.abspath(os.fspath(src_path))
+    if not os.path.isfile(src_abs):
+        raise FileNotFoundError(f"GGUF source file not found: {src_abs}")
+    total_size = os.path.getsize(src_abs)
+    if total_size < 4:
+        raise ValueError(f"Invalid GGUF file (too small): {src_abs}")
+    with open(src_abs, "rb") as fh:
+        if fh.read(4) != GGUF_MAGIC:
+            raise ValueError(f"Invalid GGUF file (missing GGUF magic): {src_abs}")
+
+    if chunk_size < 4096:
+        raise ValueError("chunk_size must be >= 4096")
+
+    secret_bytes = resolve_weight_passphrase(passphrase, path=os.fspath(dst_path))
+    salt = os.urandom(32)
+    dek = bytearray(os.urandom(32))
+    kek_nonce = os.urandom(12)
+    index_nonce = os.urandom(12)
+
+    kek = bytearray()
+    k_hdr = bytearray()
+    k_enc = bytearray()
+    try:
+        kek = bytearray(
+            _derive_kek(
+                secret_bytes,
+                salt,
+                kdf_id=kdf_id,
+                kdf_n_log2=kdf_n_log2,
+                kdf_r=kdf_r,
+                kdf_p=kdf_p,
+            )
+        )
+        header_prefix = _HEADER_PREFIX_STRUCT.pack(
+            SENC_MAGIC,
+            SENC_VERSION[0],
+            SENC_VERSION[1],
+            SENC_VERSION[2],
+            kdf_id,
+            kdf_n_log2,
+            kdf_r,
+            kdf_p,
+            0,
+        )
+        wrapped_dek = ChaCha20Poly1305(bytes(kek)).encrypt(kek_nonce, bytes(dek), header_prefix)
+        hdr_bytes_tuple = _derive_subkeys(bytes(dek), salt)
+        k_hdr = bytearray(hdr_bytes_tuple[0])
+        k_enc = bytearray(hdr_bytes_tuple[1])
+        aead_enc = ChaCha20Poly1305(bytes(k_enc))
+
+        raw_chunks: list[tuple[int, int, int]] = []
+        pos = 0
+        idx = 0
+        while pos < total_size:
+            plen = min(chunk_size, total_size - pos)
+            raw_chunks.append((idx, pos, plen))
+            pos += plen
+            idx += 1
+
+        secrets.SystemRandom().shuffle(raw_chunks)
+
+        chunk_entries: list[dict[str, Any]] = []
+        dst_offset = 0
+        for c_idx, src_off, plen in raw_chunks:
+            c_nonce = os.urandom(12)
+            ct_len = plen + 16
+            chunk_entries.append({
+                "index": c_idx,
+                "src_offset": src_off,
+                "plain_length": plen,
+                "offset": dst_offset,
+                "length": ct_len,
+                "nonce": c_nonce.hex(),
+            })
+            dst_offset += ct_len
+
+        index_obj = {
+            "format_version": __format_version__,
+            "container_kind": "gguf",
+            "original_ext": ".gguf",
+            "total_size": total_size,
+            "chunk_size": chunk_size,
+            "metadata": {"original_filename": os.path.basename(src_abs)},
+            "chunks": chunk_entries,
+            "tensors": [],
+        }
+        index_json_bytes = json.dumps(index_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        index_len = len(index_json_bytes) + 16
+
+        header_bytes = _HEADER_STRUCT.pack(
+            SENC_MAGIC,
+            SENC_VERSION[0],
+            SENC_VERSION[1],
+            SENC_VERSION[2],
+            kdf_id,
+            kdf_n_log2,
+            kdf_r,
+            kdf_p,
+            0,
+            salt,
+            kek_nonce,
+            wrapped_dek,
+            index_nonce,
+            index_len,
+        )
+        encrypted_index = ChaCha20Poly1305(bytes(k_hdr)).encrypt(index_nonce, index_json_bytes, header_bytes)
+        if len(encrypted_index) != index_len:
+            raise RuntimeError("Unexpected encrypted index length")
+
+        dst_abs = os.path.abspath(os.fspath(dst_path))
+        parent = os.path.dirname(dst_abs)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{dst_abs}.{uuid.uuid4().hex}.senc.tmp"
+        try:
+            with open(src_abs, "rb") as src_fh, open(tmp_path, "wb") as dst_fh:
+                dst_fh.write(header_bytes)
+                dst_fh.write(encrypted_index)
+                for entry in chunk_entries:
+                    src_fh.seek(int(entry["src_offset"]), os.SEEK_SET)
+                    pt = src_fh.read(int(entry["plain_length"]))
+                    if len(pt) != int(entry["plain_length"]):
+                        raise ValueError("Source GGUF file changed size during encryption")
+                    c_nonce = bytes.fromhex(str(entry["nonce"]))
+                    c_aad = f"gguf-chunk:{entry['index']}:{entry['src_offset']}:{entry['plain_length']}".encode("utf-8")
+                    ct = aead_enc.encrypt(c_nonce, pt, c_aad)
+                    dst_fh.write(ct)
+                dst_fh.flush()
+            os.replace(tmp_path, dst_abs)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+    finally:
+        _wipe_bytearray(dek)
+        _wipe_bytearray(kek)
+        _wipe_bytearray(k_hdr)
+        _wipe_bytearray(k_enc)
+
+
+def decrypt_gguf_to_bytearray(
+    senc_path: os.PathLike | str,
+    passphrase: str | bytes | bytearray | None = None,
+) -> bytearray:
+    """Verify and decrypt a GGUF SENC container purely in RAM, returning a bytearray."""
+    path = os.fspath(senc_path)
+    secret_bytes = resolve_weight_passphrase(passphrase, path=path)
+
+    kek = bytearray()
+    dek = bytearray()
+    k_hdr = bytearray()
+    k_enc = bytearray()
+    try:
+        with open(path, "rb") as fh:
+            _, unpacked, kek, dek, k_hdr, index_json_bytes = _parse_and_unwrap_header(fh, secret_bytes)
+            salt = unpacked[9]
+            _, k_enc_b = _derive_subkeys(bytes(dek), salt)
+            k_enc = bytearray(k_enc_b)
+            aead_enc = ChaCha20Poly1305(bytes(k_enc))
+
+            index_obj = json.loads(index_json_bytes.decode("utf-8"))
+            if index_obj.get("container_kind") != "gguf":
+                raise ValueError(f"SENC file is not a GGUF container: {path}")
+
+            total_size = int(index_obj["total_size"])
+            entries = index_obj.get("chunks", [])
+            data_base = fh.tell()
+            fh.seek(0, os.SEEK_END)
+            payload_len = fh.tell() - data_base
+
+            out = bytearray(total_size)
+            covered = 0
+            for entry in entries:
+                c_idx = int(entry["index"])
+                src_off = int(entry["src_offset"])
+                plen = int(entry["plain_length"])
+                offset = int(entry["offset"])
+                length = int(entry["length"])
+                nonce = bytes.fromhex(str(entry["nonce"]))
+                if offset < 0 or length < 16 or offset + length > payload_len:
+                    raise ValueError(f"Invalid GGUF chunk span for chunk {c_idx}")
+                if src_off < 0 or plen < 0 or src_off + plen > total_size:
+                    raise ValueError(f"Invalid GGUF output span for chunk {c_idx}")
+
+                fh.seek(data_base + offset, os.SEEK_SET)
+                ct = fh.read(length)
+                if len(ct) != length:
+                    raise ValueError(f"Truncated GGUF chunk ciphertext for chunk {c_idx}")
+
+                c_aad = f"gguf-chunk:{c_idx}:{src_off}:{plen}".encode("utf-8")
+                pt = aead_enc.decrypt(nonce, ct, c_aad)
+                if len(pt) != plen:
+                    raise ValueError(f"GGUF chunk length mismatch for chunk {c_idx}")
+                out[src_off : src_off + plen] = pt
+                covered += plen
+
+            if covered != total_size:
+                raise ValueError(f"GGUF decrypted byte count mismatch: {covered} != {total_size}")
+            return out
+    finally:
+        _wipe_bytearray(kek)
+        _wipe_bytearray(dek)
+        _wipe_bytearray(k_hdr)
+        _wipe_bytearray(k_enc)
+
+
+def decrypt_gguf_to_file(
+    senc_path: os.PathLike | str,
+    out_path: os.PathLike | str,
+    passphrase: str | bytes | bytearray | None = None,
+) -> None:
+    """Stream-decrypt a GGUF SENC container back to a standard .gguf file atomically."""
+    path = os.fspath(senc_path)
+    secret_bytes = resolve_weight_passphrase(passphrase, path=path)
+
+    kek = bytearray()
+    dek = bytearray()
+    k_hdr = bytearray()
+    k_enc = bytearray()
+    try:
+        with open(path, "rb") as fh:
+            _, unpacked, kek, dek, k_hdr, index_json_bytes = _parse_and_unwrap_header(fh, secret_bytes)
+            salt = unpacked[9]
+            _, k_enc_b = _derive_subkeys(bytes(dek), salt)
+            k_enc = bytearray(k_enc_b)
+            aead_enc = ChaCha20Poly1305(bytes(k_enc))
+
+            index_obj = json.loads(index_json_bytes.decode("utf-8"))
+            if index_obj.get("container_kind") != "gguf":
+                raise ValueError(f"SENC file is not a GGUF container: {path}")
+
+            total_size = int(index_obj["total_size"])
+            entries = sorted(index_obj.get("chunks", []), key=lambda e: int(e["src_offset"]))
+            data_base = fh.tell()
+            fh.seek(0, os.SEEK_END)
+            payload_len = fh.tell() - data_base
+
+            dst_abs = os.path.abspath(os.fspath(out_path))
+            parent = os.path.dirname(dst_abs)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{dst_abs}.{uuid.uuid4().hex}.gguf.tmp"
+            written = 0
+            try:
+                with open(tmp_path, "wb") as out_fh:
+                    for entry in entries:
+                        c_idx = int(entry["index"])
+                        src_off = int(entry["src_offset"])
+                        plen = int(entry["plain_length"])
+                        offset = int(entry["offset"])
+                        length = int(entry["length"])
+                        nonce = bytes.fromhex(str(entry["nonce"]))
+                        if src_off != written:
+                            raise ValueError(f"Non-contiguous GGUF chunk offset at chunk {c_idx}")
+                        if offset < 0 or length < 16 or offset + length > payload_len:
+                            raise ValueError(f"Invalid GGUF chunk span for chunk {c_idx}")
+
+                        fh.seek(data_base + offset, os.SEEK_SET)
+                        ct = fh.read(length)
+                        if len(ct) != length:
+                            raise ValueError(f"Truncated GGUF chunk ciphertext for chunk {c_idx}")
+
+                        c_aad = f"gguf-chunk:{c_idx}:{src_off}:{plen}".encode("utf-8")
+                        pt = aead_enc.decrypt(nonce, ct, c_aad)
+                        if len(pt) != plen:
+                            raise ValueError(f"GGUF chunk length mismatch for chunk {c_idx}")
+                        out_fh.write(pt)
+                        written += plen
+                    out_fh.flush()
+                if written != total_size:
+                    raise ValueError(f"GGUF decrypted byte count mismatch: {written} != {total_size}")
+                os.replace(tmp_path, dst_abs)
+            except Exception:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+                raise
+    finally:
+        _wipe_bytearray(kek)
+        _wipe_bytearray(dek)
+        _wipe_bytearray(k_hdr)
+        _wipe_bytearray(k_enc)
+
+
 def encrypt_weights_file(
     src_path: os.PathLike | str,
     dst_path: os.PathLike | str,
     passphrase: str | bytes | bytearray | None = None,
     kdf_n_log2: int = 14,
 ) -> None:
-    """Load a safetensors or PyTorch checkpoint and encrypt it into an SENC v1.0.0 file."""
+    """Load a safetensors, PyTorch checkpoint, or GGUF model and encrypt it into an SENC v1.0.0 file."""
+    if is_gguf_file(src_path):
+        encrypt_gguf_file(src_path, dst_path, passphrase=passphrase, kdf_n_log2=kdf_n_log2)
+        return
     sd, metadata = _load_reference_weights(src_path)
     encrypt_state_dict(
         sd,
@@ -492,6 +833,10 @@ def decrypt_weights_to_state_dict(
             aead_enc = ChaCha20Poly1305(bytes(k_enc))
 
             index_obj = json.loads(index_json_bytes.decode("utf-8"))
+            if index_obj.get("container_kind") == "gguf":
+                raise ValueError(
+                    f"SENC file '{path}' contains a GGUF model; load it with ComfyUI-GGUF nodes or decrypt_gguf_to_bytearray()"
+                )
             metadata = {str(k): str(v) for k, v in index_obj.get("metadata", {}).items()}
             entries = index_obj.get("tensors", [])
 
@@ -536,7 +881,10 @@ def decrypt_weights_file(
     out_path: os.PathLike | str,
     passphrase: str | bytes | bytearray | None = None,
 ) -> None:
-    """Decrypt a .senc file and write it out as a standard safetensors weight file."""
+    """Decrypt a .senc file and write it out as a standard safetensors or GGUF weight file."""
+    if peek_senc_container_kind(senc_path, passphrase=passphrase) == "gguf":
+        decrypt_gguf_to_file(senc_path, out_path, passphrase=passphrase)
+        return
     from safetensors.torch import save_file
 
     sd, metadata = decrypt_weights_to_state_dict(senc_path, passphrase=passphrase, device="cpu")
@@ -564,6 +912,16 @@ def verify_weights_file(
     passphrase: str | bytes | bytearray | None = None,
 ) -> bool:
     """Decrypt senc_path and verify bit-for-bit equality against ref_path."""
+    if peek_senc_container_kind(senc_path, passphrase=passphrase) == "gguf":
+        ref_abs = os.path.abspath(os.fspath(ref_path))
+        if not os.path.isfile(ref_abs):
+            return False
+        dec = decrypt_gguf_to_bytearray(senc_path, passphrase=passphrase)
+        if len(dec) != os.path.getsize(ref_abs):
+            return False
+        with open(ref_abs, "rb") as fh:
+            return fh.read() == dec
+
     sd_senc, meta_senc = decrypt_weights_to_state_dict(senc_path, passphrase=passphrase)
     sd_ref, meta_ref = _load_reference_weights(ref_path)
 
@@ -768,6 +1126,8 @@ __all__ = [
     "DEFAULT_WEIGHT_PASSPHRASE",
     "SENC_MAGIC",
     "SENC_VERSION",
+    "GGUF_MAGIC",
+    "GGUF_CHUNK_SIZE",
     "KDF_SCRYPT",
     "KDF_RAW_32B",
     "set_weight_passphrase",
@@ -776,7 +1136,12 @@ __all__ = [
     "set_key_provider",
     "resolve_weight_passphrase",
     "is_senc_file",
+    "is_gguf_file",
+    "peek_senc_container_kind",
     "encrypt_state_dict",
+    "encrypt_gguf_file",
+    "decrypt_gguf_to_bytearray",
+    "decrypt_gguf_to_file",
     "encrypt_weights_file",
     "decrypt_weights_to_state_dict",
     "decrypt_weights_file",

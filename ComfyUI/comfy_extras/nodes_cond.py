@@ -9,7 +9,7 @@ import comfy.utils
 import folder_paths
 from comfy.cli_args import args
 from comfy_api.latest import ComfyExtension, io
-from safe_comfyui import is_safe_mode
+from safe_comfyui import is_safe_mode, should_strip_metadata
 from safe_comfyui.encrypted_store import encrypted_store
 
 
@@ -159,7 +159,7 @@ class SaveConditioning(io.ComfyNode):
             raw_bytes = safetensors.torch.save(cpu_sd, metadata=None)
             encrypted_store.write_bytes(out_path, raw_bytes)
         else:
-            metadata = None if args.disable_metadata else {"conditioning_options": json.dumps(values)}
+            metadata = None if (args.disable_metadata or should_strip_metadata()) else {"conditioning_options": json.dumps(values)}
             safetensors.torch.save_file(cpu_sd, out_path, metadata=metadata)
         return io.NodeOutput(conditioning)
 

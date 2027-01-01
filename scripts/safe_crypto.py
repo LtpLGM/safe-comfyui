@@ -33,9 +33,10 @@ from safe_comfyui.senc_weights import (
     SENC_MAGIC,
     decrypt_weights_file,
     encrypt_weights_file,
+    peek_senc_container_kind,
 )
 
-WEIGHT_EXTENSIONS = frozenset({".safetensors", ".pt", ".pth", ".ckpt", ".bin"})
+WEIGHT_EXTENSIONS = frozenset({".safetensors", ".pt", ".pth", ".ckpt", ".bin", ".gguf"})
 
 
 def detect_magic(path: Path) -> str | None:
@@ -112,6 +113,7 @@ def _resolve_output_path(
     base_dir: Path | None,
     out: str | None,
     in_place: bool,
+    decrypt_weight_ext: str = ".safetensors",
 ) -> Path:
     if out:
         out_path = Path(out).resolve()
@@ -122,7 +124,7 @@ def _resolve_output_path(
         if action == "encrypt" and kind == "weight":
             return dest.with_suffix(".senc")
         if action == "decrypt" and kind == "weight":
-            return dest.with_suffix(".safetensors")
+            return dest.with_suffix(decrypt_weight_ext)
         if action == "decrypt" and kind == "file" and dest.name.endswith(".scfs"):
             return dest.with_name(dest.name[:-5])
         return dest
@@ -131,7 +133,7 @@ def _resolve_output_path(
         if action == "encrypt" and kind == "weight":
             return src.with_suffix(".senc")
         if action == "decrypt" and kind == "weight":
-            return src.with_suffix(".safetensors")
+            return src.with_suffix(decrypt_weight_ext)
         return src
 
     # Default non-destructive output alongside source file
@@ -142,7 +144,7 @@ def _resolve_output_path(
 
     # action == "decrypt"
     if kind == "weight":
-        return src.with_suffix(".safetensors")
+        return src.with_suffix(decrypt_weight_ext)
     if kind == "file" and src.name.endswith(".scfs"):
         return src.with_name(src.name[:-5])
     if src.suffix:
@@ -211,6 +213,15 @@ def process_batch(
                 stats["skipped"] += 1
                 continue
 
+        decrypt_weight_ext = ".safetensors"
+        if action == "decrypt" and eff_kind == "weight":
+            try:
+                peek_secret = _read_passphrase(passphrase, key_file, eff_kind)
+                if peek_senc_container_kind(src, passphrase=peek_secret) == "gguf":
+                    decrypt_weight_ext = ".gguf"
+            except Exception:
+                pass
+
         dst = _resolve_output_path(
             src,
             action=action,
@@ -219,6 +230,7 @@ def process_batch(
             base_dir=base_dir,
             out=out,
             in_place=in_place,
+            decrypt_weight_ext=decrypt_weight_ext,
         )
 
         if dry_run:
