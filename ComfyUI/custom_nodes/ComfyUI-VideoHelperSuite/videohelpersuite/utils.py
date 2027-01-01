@@ -124,22 +124,28 @@ def try_download_video(url):
     return file
 
 def is_safe_path(path, strict=False):
+    from .safe_vhs import vhs_is_within_safe_roots
+    from safe_comfyui import is_safe_mode
+    if is_safe_mode():
+        return vhs_is_within_safe_roots(path)
     if "VHS_STRICT_PATHS" not in os.environ and not strict:
         return True
-    basedir = os.path.abspath('.')
+    basedir = os.path.realpath('.')
     try:
-        common_path = os.path.commonpath([basedir, path])
-    except:
+        real_path = os.path.realpath(path)
+        common_path = os.path.commonpath([basedir, real_path])
+    except Exception:
         #Different drive on windows
         return False
     return common_path == basedir
 
 def get_sorted_dir_files_from_directory(directory: str, skip_first_images: int=0, select_every_nth: int=1, extensions: Iterable=None):
+    from .safe_vhs import vhs_listdir, vhs_isfile
     directory = strip_path(directory)
-    dir_files = os.listdir(directory)
+    dir_files = vhs_listdir(directory)
     dir_files = sorted(dir_files)
     dir_files = [os.path.join(directory, x) for x in dir_files]
-    dir_files = list(filter(lambda filepath: os.path.isfile(filepath), dir_files))
+    dir_files = list(filter(lambda filepath: vhs_isfile(filepath), dir_files))
     # filter by extension, if needed
     if extensions is not None:
         extensions = list(extensions)
@@ -159,9 +165,10 @@ def get_sorted_dir_files_from_directory(directory: str, skip_first_images: int=0
 def calculate_file_hash(filename: str, hash_every_n: int = 1):
     #Larger video files were taking >.5 seconds to hash even when cached,
     #so instead the modified time from the filesystem is used as a hash
+    from .safe_vhs import vhs_getmtime
     h = hashlib.sha256()
     h.update(filename.encode())
-    h.update(str(os.path.getmtime(filename)).encode())
+    h.update(str(vhs_getmtime(filename)).encode())
     return h.hexdigest()
 
 prompt_queue = server.PromptServer.instance.prompt_queue
@@ -222,20 +229,22 @@ def requeue_workflow(requeue_required=(-1,True)):
         requeue_workflow_unchecked()
 
 def get_audio(file, start_time=0, duration=0):
-    args = [ffmpeg_path, "-i", file]
-    if start_time > 0:
-        args += ["-ss", str(start_time)]
-    if duration > 0:
-        args += ["-t", str(duration)]
-    try:
-        #TODO: scan for sample rate and maintain
-        res =  subprocess.run(args + ["-f", "f32le", "-"],
-                              capture_output=True, check=True)
-        audio = torch.frombuffer(bytearray(res.stdout), dtype=torch.float32)
-        match = re.search(', (\\d+) Hz, (\\w+), ',res.stderr.decode(*ENCODE_ARGS))
-    except subprocess.CalledProcessError as e:
-        raise Exception(f"VHS failed to extract audio from {file}:\n" \
-                + e.stderr.decode(*ENCODE_ARGS))
+    from .safe_vhs import vhs_materialize_for_read
+    with vhs_materialize_for_read(file) as mat_file:
+        args = [ffmpeg_path, "-i", mat_file]
+        if start_time > 0:
+            args += ["-ss", str(start_time)]
+        if duration > 0:
+            args += ["-t", str(duration)]
+        try:
+            #TODO: scan for sample rate and maintain
+            res = subprocess.run(args + ["-f", "f32le", "-"],
+                                 capture_output=True, check=True)
+            audio = torch.frombuffer(bytearray(res.stdout), dtype=torch.float32)
+            match = re.search(', (\\d+) Hz, (\\w+), ',res.stderr.decode(*ENCODE_ARGS))
+        except subprocess.CalledProcessError as e:
+            raise Exception(f"VHS failed to extract audio from {file}:\n" \
+                    + e.stderr.decode(*ENCODE_ARGS))
     if match:
         ar = int(match.group(1))
         #NOTE: Just throwing an error for other channel types right now
@@ -273,8 +282,9 @@ def is_url(url):
 
 def validate_sequence(path):
     #Check if path is a valid ffmpeg sequence that points to at least one file
+    from .safe_vhs import vhs_isdir, vhs_listdir
     (path, file) = os.path.split(path)
-    if not os.path.isdir(path):
+    if not vhs_isdir(path):
         return False
     match = re.search('%0?\\d+d', file)
     if not match:
@@ -285,7 +295,7 @@ def validate_sequence(path):
     else:
         seq = '\\\\d{%s}' % seq[1:-1]
     file_matcher = re.compile(re.sub('%0?\\d+d', seq, file))
-    for file in os.listdir(path):
+    for file in vhs_listdir(path):
         if file_matcher.fullmatch(file):
             return True
     return False
@@ -302,16 +312,18 @@ def strip_path(path):
         path = path[:-1]
     return path
 def hash_path(path):
+    from .safe_vhs import vhs_isfile
     if path is None:
         return "input"
     if is_url(path):
         return "url"
-    if not os.path.isfile(path):
+    if not vhs_isfile(path):
         return "DNE"
     return calculate_file_hash(strip_path(path))
 
 
 def validate_path(path, allow_none=False, allow_url=True):
+    from .safe_vhs import vhs_isfile
     if path is None:
         return allow_none
     if is_url(path):
@@ -319,7 +331,7 @@ def validate_path(path, allow_none=False, allow_url=True):
         if not allow_url:
             return "URLs are unsupported for this path"
         return is_safe_path(path)
-    if not os.path.isfile(strip_path(path)):
+    if not vhs_isfile(strip_path(path)):
         return "Invalid file path: {}".format(path)
     return is_safe_path(path)
 

@@ -301,9 +301,17 @@ def process_with_loras(wildcard_opt, model, clip, title="Positive", seed=None, c
             lora["clip"] = clip
             pipe_lora_stack.append(lora)
 
-    log_node_info("easy wildcards",f"{title}: {pass2}")
-    if pass1 != pass2:
-        log_node_info("easy wildcards",f'{title}_decode: {pass1}')
+    from safe_comfyui import is_safe_mode
+    from safe_comfyui.redactor import redactor
+    if is_safe_mode():
+        redactor.register_secret(pass2)
+        if pass1 != pass2:
+            redactor.register_secret(pass1)
+        log_node_info("easy wildcards", f"{title}: [REDACTED]")
+    else:
+        log_node_info("easy wildcards",f"{title}: {pass2}")
+        if pass1 != pass2:
+            log_node_info("easy wildcards",f'{title}_decode: {pass1}')
 
     return model, clip, pass2, pass1, show_wildcard_prompt, pipe_lora_stack
 

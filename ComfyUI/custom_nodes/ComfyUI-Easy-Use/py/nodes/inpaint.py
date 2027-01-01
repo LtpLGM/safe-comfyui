@@ -1,6 +1,7 @@
 import re
 import torch
 import comfy
+import comfy.utils
 from comfy_extras.nodes_mask import GrowMask
 from nodes import VAEEncodeForInpaint, NODE_CLASS_MAPPINGS as ALL_NODE_CLASS_MAPPINGS
 from ..libs.utils import get_local_filepath
@@ -30,7 +31,7 @@ class applyFooocusInpaint:
         from ..modules.fooocus import InpaintHead, InpaintWorker
         head_file = get_local_filepath(FOOOCUS_INPAINT_HEAD[head]["model_url"], INPAINT_DIR)
         inpaint_head_model = InpaintHead()
-        sd = torch.load(head_file, map_location='cpu')
+        sd = comfy.utils.load_torch_file(head_file, safe_load=True)
         inpaint_head_model.load_state_dict(sd)
 
         patch_file = get_local_filepath(FOOOCUS_INPAINT_PATCH[patch]["model_url"], INPAINT_DIR)

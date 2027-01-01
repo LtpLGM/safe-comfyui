@@ -394,10 +394,14 @@ async def save_preview(request):
     if extension not in _PREVIEW_FORMATS:
         return web.Response(status=400)
 
+    from safe_comfyui import is_safe_mode
+    from safe_comfyui.encrypted_store import encrypted_store, strip_image_metadata_bytes
+
     temp_dir = folder_paths.get_directory_by_type("temp")
     filepath = os.path.join(temp_dir, filename)
+    file_ok = encrypted_store.isfile(filepath) if is_safe_mode() else os.path.isfile(filepath)
     if (os.path.commonpath((os.path.realpath(temp_dir), os.path.realpath(filepath)))
-            != os.path.realpath(temp_dir) or not os.path.isfile(filepath)):
+            != os.path.realpath(temp_dir) or not file_ok):
         return web.Response(status=400)
 
     image_path = os.path.splitext(model_path)[0] + extension
@@ -412,8 +416,13 @@ async def save_preview(request):
                 dir=os.path.dirname(image_path), prefix=".easyuse-preview-", delete=False
         ) as staged:
             staged_path = staged.name
-            with open(filepath, "rb") as source:
-                shutil.copyfileobj(source, staged)
+            if is_safe_mode():
+                raw_preview = encrypted_store.read_bytes(filepath)
+                raw_preview = strip_image_metadata_bytes(raw_preview, image_path)
+                staged.write(raw_preview)
+            else:
+                with open(filepath, "rb") as source:
+                    shutil.copyfileobj(source, staged)
         with Image.open(staged_path) as image:
             if image.format != _PREVIEW_FORMATS[extension]:
                 return web.Response(status=400)

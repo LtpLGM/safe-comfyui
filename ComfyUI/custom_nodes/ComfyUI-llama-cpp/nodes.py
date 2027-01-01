@@ -127,6 +127,53 @@ class LLAMA_CPP_STORAGE:
     current_embedding_mode = False
     messages = {}
     sys_prompts = {}
+    _temp_dirs = []
+
+    @classmethod
+    def _cleanup_temp_dirs(cls):
+        import shutil
+        while cls._temp_dirs:
+            d = cls._temp_dirs.pop()
+            shutil.rmtree(d, ignore_errors=True)
+
+    @classmethod
+    def _resolve_llm_path(cls, rel_name: str) -> str:
+        llm_root = os.path.realpath(os.path.join(folder_paths.models_dir, "LLM"))
+        candidate = os.path.realpath(os.path.join(llm_root, rel_name))
+        try:
+            if os.path.commonpath([llm_root, candidate]) != llm_root:
+                raise ValueError(f"Invalid LLM model path outside models/LLM: {rel_name}")
+        except ValueError:
+            raise ValueError(f"Invalid LLM model path outside models/LLM: {rel_name}")
+        return candidate
+
+    @classmethod
+    def _prepare_model_file(cls, path: str) -> str:
+        """Decrypt SENC/SCFS-encrypted GGUF into RAM-backed /dev/shm (Linux) or private temp file."""
+        import tempfile
+        raw = None
+        try:
+            from safe_comfyui import senc_weights
+            if senc_weights.is_senc_file(path):
+                raw = senc_weights.decrypt_gguf_to_bytearray(path)
+        except ImportError:
+            pass
+        if raw is None:
+            try:
+                from safe_comfyui.encrypted_store import encrypted_store, is_scfs_file
+                if is_scfs_file(path):
+                    raw = encrypted_store.read_bytes(path, allow_plaintext=True)
+            except ImportError:
+                pass
+        if raw is None:
+            return path
+        shm_dir = "/dev/shm" if (os.name == "posix" and os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)) else None
+        tmp_dir = tempfile.mkdtemp(prefix="safe_llama_", dir=shm_dir)
+        cls._temp_dirs.append(tmp_dir)
+        out_path = os.path.join(tmp_dir, "model.gguf")
+        with open(out_path, "wb") as fh:
+            fh.write(raw)
+        return out_path
     
     @classmethod
     def ensure_embedding_mode(cls, enable_embeddings: bool):
@@ -198,11 +245,13 @@ class LLAMA_CPP_STORAGE:
         cls.llm = None
         cls.chat_handler = None
         cls.current_config = None
+        cls.current_embedding_mode = False
         if all:
             cls.clean_state()
         
         gc.collect()
         mm.soft_empty_cache()
+        cls._cleanup_temp_dirs()
     
     @classmethod
     def load_model(cls, config):
@@ -269,7 +318,7 @@ class LLAMA_CPP_STORAGE:
         load_mtp = config["load_mtp"]
         n_gpu_layers = -1
         
-        model_path = os.path.join(folder_paths.models_dir, 'LLM', model)
+        model_path = cls._resolve_llm_path(model)
         handler_cls = get_chat_handler(chat_handler)
         
         if vram_limit != -1:
@@ -278,7 +327,7 @@ class LLAMA_CPP_STORAGE:
             gguf_layer_size = gguf_size / gguf_layers
         
         if mmproj and mmproj != "None":
-            mmproj_path = os.path.join(folder_paths.models_dir, 'LLM', mmproj)
+            mmproj_path = cls._resolve_llm_path(mmproj)
             if chat_handler == "None":
                 raise ValueError('"chat_handler" cannot be None when mmproj is used!')
             
@@ -290,9 +339,10 @@ class LLAMA_CPP_STORAGE:
                 n_gpu_layers = max(1, int((vram_limit - mmproj_size) / gguf_layer_size))
             
             print(f"[llama-cpp_vlm] Loading clip: {mmproj}")
+            effective_mmproj_path = cls._prepare_model_file(mmproj_path)
             
             think_mode = "Thinking" in chat_handler
-            kwargs = {"clip_model_path": mmproj_path, "verbose": False}
+            kwargs = {"clip_model_path": effective_mmproj_path, "verbose": False}
             if chat_handler in ["Qwen3-VL", "Qwen3-VL-Thinking"]:
                 kwargs["force_reasoning"] = think_mode
                 kwargs["image_max_tokens"] = image_max_tokens
@@ -307,6 +357,7 @@ class LLAMA_CPP_STORAGE:
             try:
                 cls.chat_handler = handler_cls(**kwargs)
             except Exception as e:
+                cls._cleanup_temp_dirs()
                 raise RuntimeError(f"{e}\nPlease update llama-cpp-python from 'https://github.com/JamePeng/llama-cpp-python/releases'")
 
         else:
@@ -319,8 +370,9 @@ class LLAMA_CPP_STORAGE:
         
         print(f"[llama-cpp_vlm] Loading model: {model}")
         print(f"[llama-cpp_vlm] n_gpu_layers = {n_gpu_layers}")
+        effective_model_path = cls._prepare_model_file(model_path)
         kwargs = {
-            "model_path": model_path,
+            "model_path": effective_model_path,
             "chat_handler": cls.chat_handler,
             "n_gpu_layers": n_gpu_layers,
             "n_ctx": n_ctx,
@@ -332,7 +384,11 @@ class LLAMA_CPP_STORAGE:
             if load_mtp:
                 raise RuntimeError('"load_mtp" is unavailable! Please upgrade your llama-cpp-python.')
             
-        cls.llm = Llama(**kwargs)
+        try:
+            cls.llm = Llama(**kwargs)
+        except Exception:
+            cls._cleanup_temp_dirs()
+            raise
 
 any_type = AnyType("*")
 
@@ -345,7 +401,10 @@ if not hasattr(mm, "unload_all_models_backup"):
     mm.unload_all_models = patched_unload_all_models
     print("[llama-cpp_vlm] Model cleanup hook applied!")
 
-llm_extensions = ['.ckpt', '.pt', '.bin', '.pth', '.safetensors', '.gguf']
+import atexit as _atexit
+_atexit.register(LLAMA_CPP_STORAGE._cleanup_temp_dirs)
+
+llm_extensions = ['.ckpt', '.pt', '.bin', '.pth', '.safetensors', '.gguf', '.senc']
 folder_paths.folder_names_and_paths["LLM"] = ([os.path.join(folder_paths.models_dir, "LLM")], llm_extensions)
 preset_prompts = {
     "Empty - Nothing": "",
@@ -563,6 +622,17 @@ class llama_cpp_instruct_adv:
         llama_model = llama_model[0] if isinstance(llama_model, list) else llama_model
         preset_prompt = preset_prompt[0] if isinstance(preset_prompt, list) else preset_prompt
         custom_prompt = custom_prompt[0] if isinstance(custom_prompt, list) else custom_prompt
+        try:
+            from safe_comfyui import is_safe_mode
+            from safe_comfyui.redactor import redactor
+            if is_safe_mode():
+                if custom_prompt:
+                    redactor.register_secret(str(custom_prompt))
+                _sp = system_prompt[0] if isinstance(system_prompt, list) else system_prompt
+                if _sp:
+                    redactor.register_secret(str(_sp))
+        except ImportError:
+            pass
         system_prompt = system_prompt[0] if isinstance(system_prompt, list) else system_prompt
         inference_mode = inference_mode[0] if isinstance(inference_mode, list) else inference_mode
         max_frames = max_frames[0] if isinstance(max_frames, list) else max_frames
@@ -1506,7 +1576,11 @@ class llama_cpp_text_encoder:
             if trim_idx > 0 and hidden_tensor.shape[1] > trim_idx:
                 hidden_tensor = hidden_tensor[:, trim_idx:, :]
             else:
-                print(f"\n[llama-cpp_vlm] Warning: Trim failed! Token IDs: {tokens[:10]}...")
+                from safe_comfyui import is_safe_mode
+                if is_safe_mode():
+                    print("\n[llama-cpp_vlm] Warning: Trim failed! [REDACTED]")
+                else:
+                    print(f"\n[llama-cpp_vlm] Warning: Trim failed! Token IDs: {tokens[:10]}...")
                 
         seq_len = hidden_tensor.shape[1]
         pooled = torch.zeros((hidden_tensor.shape[0], hidden_tensor.shape[-1]), dtype=torch.float32)

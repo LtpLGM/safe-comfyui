@@ -426,12 +426,21 @@ class saveImageLazy():
 
       counter = 1
 
-      if os.path.exists(full_output_folder) and os.listdir(full_output_folder):
+      from safe_comfyui import is_safe_mode, should_strip_metadata
+      from safe_comfyui.encrypted_store import encrypted_store, strip_image_metadata_bytes
+      import io as _io
+
+      existing_names = (
+        encrypted_store.listdir(full_output_folder)
+        if is_safe_mode() and encrypted_store.exists(full_output_folder)
+        else (os.listdir(full_output_folder) if (not is_safe_mode() and os.path.exists(full_output_folder)) else [])
+      )
+      if existing_names:
         filtered_filenames = list(filter(
           lambda filename: filename.startswith(
             filename_with_batch_num + "_")
                            and filename[len(filename_with_batch_num) + 1:-4].isdigit(),
-          os.listdir(full_output_folder)
+          existing_names
         ))
 
         if filtered_filenames:
@@ -445,7 +454,7 @@ class saveImageLazy():
 
       save_path = os.path.join(full_output_folder, file)
 
-      if save_metadata:
+      if save_metadata and not should_strip_metadata():
         metadata = PngInfo()
         if prompt is not None:
           metadata.add_text("prompt", json.dumps(prompt))
@@ -454,7 +463,15 @@ class saveImageLazy():
             metadata.add_text(
               x, json.dumps(extra_pnginfo[x]))
 
-      img.save(save_path, pnginfo=metadata)
+      if is_safe_mode():
+        buf = _io.BytesIO()
+        img.save(buf, format="PNG", pnginfo=metadata)
+        raw = buf.getvalue()
+        if should_strip_metadata():
+          raw = strip_image_metadata_bytes(raw, save_path)
+        encrypted_store.write_bytes(save_path, raw)
+      else:
+        img.save(save_path, pnginfo=metadata)
 
       results.append({
         "filename": file,

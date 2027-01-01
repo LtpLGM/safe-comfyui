@@ -9,11 +9,12 @@ import folder_paths
 from comfy.k_diffusion.utils import FolderOfImages
 from comfy.utils import common_upscale, ProgressBar
 from .logger import logger
-from .utils import BIGMAX, calculate_file_hash, get_sorted_dir_files_from_directory, validate_path, strip_path
+from .utils import BIGMAX, calculate_file_hash, get_sorted_dir_files_from_directory, validate_path, strip_path, is_safe_path
+from .safe_vhs import vhs_isdir, vhs_listdir, vhs_isfile, vhs_open_pil_image
 
 
 def is_changed_load_images(directory: str, image_load_cap: int = 0, skip_first_images: int = 0, select_every_nth: int = 1, **kwargs):
-    if not os.path.isdir(directory):
+    if not vhs_isdir(directory):
             return False
         
     dir_files = get_sorted_dir_files_from_directory(directory, skip_first_images, select_every_nth, FolderOfImages.IMG_EXTENSIONS)
@@ -27,16 +28,20 @@ def is_changed_load_images(directory: str, image_load_cap: int = 0, skip_first_i
 
 
 def validate_load_images(directory: str):
-    if not os.path.isdir(directory):
+    if not is_safe_path(directory):
+        return f"Directory '{directory}' is outside allowed paths."
+    if not vhs_isdir(directory):
             return f"Directory '{directory}' cannot be found."
-    dir_files = os.listdir(directory)
+    dir_files = vhs_listdir(directory)
     if len(dir_files) == 0:
         return f"No files in directory '{directory}'."
 
     return True
 
 def images_generator(directory: str, image_load_cap: int = 0, skip_first_images: int = 0, select_every_nth: int = 1, meta_batch=None, unique_id=None):
-    if not os.path.isdir(directory):
+    if not is_safe_path(directory):
+        raise PermissionError(f"Directory '{directory}' is outside allowed paths.")
+    if not vhs_isdir(directory):
         raise FileNotFoundError(f"Directory '{directory} cannot be found.")
     dir_files = get_sorted_dir_files_from_directory(directory, skip_first_images, select_every_nth, FolderOfImages.IMG_EXTENSIONS)
 
@@ -47,7 +52,7 @@ def images_generator(directory: str, image_load_cap: int = 0, skip_first_images:
     sizes = {}
     has_alpha = False
     for image_path in dir_files:
-        i = Image.open(image_path)
+        i = vhs_open_pil_image(image_path)
         #exif_transpose can only ever rotate, but rotating can swap width/height
         i = ImageOps.exif_transpose(i)
         has_alpha |= 'A' in i.getbands()
@@ -60,7 +65,7 @@ def images_generator(directory: str, image_load_cap: int = 0, skip_first_images:
 
     iformat = "RGBA" if has_alpha else "RGB"
     def load_image(file_path):
-        i = Image.open(file_path)
+        i = vhs_open_pil_image(file_path)
         i = ImageOps.exif_transpose(i)
         i = i.convert(iformat)
         i = np.array(i, dtype=np.float32)
@@ -123,8 +128,8 @@ class LoadImagesFromDirectoryUpload:
     def INPUT_TYPES(s):
         input_dir = folder_paths.get_input_directory()
         directories = []
-        for item in os.listdir(input_dir):
-            if not os.path.isfile(os.path.join(input_dir, item)) and item != "clipspace":
+        for item in vhs_listdir(input_dir):
+            if not vhs_isfile(os.path.join(input_dir, item)) and item != "clipspace":
                 directories.append(item)
         return {
             "required": {

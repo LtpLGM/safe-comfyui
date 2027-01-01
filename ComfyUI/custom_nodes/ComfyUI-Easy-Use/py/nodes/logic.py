@@ -1598,24 +1598,52 @@ class saveText(io.ComfyNode):
                 exif_data = metadata
             file = f"{filename_prefix}.{extension}"
             try:
+                from safe_comfyui import is_safe_mode, should_strip_metadata
+                from safe_comfyui.encrypted_store import encrypted_store, strip_image_metadata_bytes
+                import io as _io
+
                 output_file = os.path.abspath(os.path.join(output_path, file))
-                if extension in ["jpg", "jpeg"]:
-                    img.save(output_file, quality=quality, optimize=True)
-                elif extension == "webp":
-                    img.save(output_file, quality=quality, lossless=lossless_webp, exif=exif_data)
-                elif extension == "png":
-                    img.save(output_file, pnginfo=exif_data, optimize=True)
-                elif extension == "bmp":
-                    img.save(output_file)
-                elif extension == "tiff":
-                    img.save(output_file, quality=quality, optimize=True)
+                if is_safe_mode():
+                    buf = _io.BytesIO()
+                    strip_meta = should_strip_metadata()
+                    if extension in ["jpg", "jpeg"]:
+                        img.save(buf, format="JPEG", quality=quality, optimize=True)
+                    elif extension == "webp":
+                        img.save(buf, format="WEBP", quality=quality, lossless=lossless_webp, exif=b"" if strip_meta else exif_data)
+                    elif extension == "png":
+                        img.save(buf, format="PNG", pnginfo=None if strip_meta else exif_data, optimize=True)
+                    elif extension == "bmp":
+                        img.save(buf, format="BMP")
+                    elif extension == "tiff":
+                        img.save(buf, format="TIFF", quality=quality, optimize=True)
+                    else:
+                        img.save(buf, format="PNG", pnginfo=None if strip_meta else exif_data, optimize=True)
+                    raw = buf.getvalue()
+                    if strip_meta:
+                        raw = strip_image_metadata_bytes(raw, output_file)
+                    encrypted_store.write_bytes(output_file, raw)
                 else:
-                    img.save(output_file, pnginfo=exif_data, optimize=True)
+                    if extension in ["jpg", "jpeg"]:
+                        img.save(output_file, quality=quality, optimize=True)
+                    elif extension == "webp":
+                        img.save(output_file, quality=quality, lossless=lossless_webp, exif=exif_data)
+                    elif extension == "png":
+                        img.save(output_file, pnginfo=exif_data, optimize=True)
+                    elif extension == "bmp":
+                        img.save(output_file)
+                    elif extension == "tiff":
+                        img.save(output_file, quality=quality, optimize=True)
+                    else:
+                        img.save(output_file, pnginfo=exif_data, optimize=True)
             except Exception as e:
                 print(e)
 
     @classmethod
     def execute(cls, text, output_file_path, file_name, file_extension, overwrite, image=None, **kwargs):
+        from safe_comfyui import is_safe_mode
+        from safe_comfyui.encrypted_store import encrypted_store
+        import io as _io
+
         if isinstance(file_name, list):
             file_name = file_name[0]
 
@@ -1630,20 +1658,34 @@ class saveText(io.ComfyNode):
         filepath = resolve_output_file_path(
             output_dir, output_file_path, file_name, file_extension
         )
-        os.makedirs(os.path.dirname(filepath), exist_ok=True)
-
         file_mode = "w" if overwrite else "a"
         log_node_info("Save Text", f"Saving to {filepath}")
 
-        if file_extension == "csv":
-            with open(filepath, file_mode, newline="", encoding="utf-8") as csv_file:
-                csv_writer = csv.writer(csv_file)
+        if is_safe_mode():
+            encrypted_store.makedirs(os.path.dirname(filepath), exist_ok=True)
+            existing_text = ""
+            if not overwrite and encrypted_store.exists(filepath):
+                existing_text = encrypted_store.read_bytes(filepath).decode("utf-8", errors="replace")
+            if file_extension == "csv":
+                sbuf = _io.StringIO()
+                csv_writer = csv.writer(sbuf)
                 for line in [i.strip() for i in text.split("\n")]:
                     csv_writer.writerow([line])
+                new_payload = existing_text + sbuf.getvalue()
+            else:
+                new_payload = existing_text + str(text)
+            encrypted_store.write_bytes(filepath, new_payload.encode("utf-8"))
         else:
-            with open(filepath, file_mode, newline="", encoding="utf-8") as text_file:
-                for line in text:
-                    text_file.write(line)
+            os.makedirs(os.path.dirname(filepath), exist_ok=True)
+            if file_extension == "csv":
+                with open(filepath, file_mode, newline="", encoding="utf-8") as csv_file:
+                    csv_writer = csv.writer(csv_file)
+                    for line in [i.strip() for i in text.split("\n")]:
+                        csv_writer.writerow([line])
+            else:
+                with open(filepath, file_mode, newline="", encoding="utf-8") as text_file:
+                    for line in text:
+                        text_file.write(line)
 
         result_image = None
         if image is not None:
@@ -1652,14 +1694,17 @@ class saveText(io.ComfyNode):
             )
             if not overwrite:
                 index = 1
-                while os.path.exists(imagepath):
+                while (encrypted_store.exists(imagepath) if is_safe_mode() else os.path.exists(imagepath)):
                     imagepath = resolve_output_file_path(
                         output_dir, output_file_path, f"{file_name}_{index}", "png"
                     )
                     index += 1
 
             image_output_path = os.path.dirname(imagepath)
-            os.makedirs(image_output_path, exist_ok=True)
+            if is_safe_mode():
+                encrypted_store.makedirs(image_output_path, exist_ok=True)
+            else:
+                os.makedirs(image_output_path, exist_ok=True)
 
             images_tensor = torch.cat([image], dim=0)
             image_name = os.path.splitext(os.path.basename(imagepath))[0]

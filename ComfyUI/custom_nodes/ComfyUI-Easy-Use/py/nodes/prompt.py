@@ -646,7 +646,14 @@ class portraitMaster(io.ComfyNode):
         if photorealism_improvement == "enable":
             negative_prompt = negative_prompt + ", (shinny skin, reflections on the skin, skin reflections:1.25)"
 
-        log_node_info("Portrait Master as generate the prompt:", prompt)
+        from safe_comfyui import is_safe_mode
+        from safe_comfyui.redactor import redactor
+        if is_safe_mode():
+            redactor.register_secret(prompt)
+            redactor.register_secret(negative_prompt)
+            log_node_info("Portrait Master as generate the prompt:", "[REDACTED]")
+        else:
+            log_node_info("Portrait Master as generate the prompt:", prompt)
 
         return io.NodeOutput(prompt, negative_prompt)
 

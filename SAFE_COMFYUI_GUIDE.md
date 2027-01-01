@@ -1,6 +1,6 @@
 # Safe-ComfyUI 反平台审查加固说明与使用指南
 
-- **加固模块版本**：`safe_comfyui v0.6.0`
+- **加固模块版本**：`safe_comfyui v0.7.0`
 - **基线版本**：ComfyUI `0.50.0`（commit `efec4b05cdedf766eaa4cb76135dc22fc35a6a48`）
 - **内置默认对称密码**：`114514`（明文内建于程序，用于反制自动化巡查与反哈希；产物/日志/权重按不同密钥域派生，开箱即用、跨重启无缝读取）
 - **加密格式版本**：
@@ -35,7 +35,7 @@
 4. 验证版本号：
    ```bash
    python ComfyUI/main.py --safe-version
-   # 输出: Safe-ComfyUI 0.6.0 (ComfyUI 0.50.0)
+   # 输出: Safe-ComfyUI 0.7.0 (ComfyUI 0.50.0)
    ```
 
 ---
@@ -129,7 +129,7 @@ python ComfyUI/main.py --safe-io-mode memory --listen 0.0.0.0 --port 8188
 | `--safe-primary-repo-revision` | 默认分支 | 主远程仓库分支/Revision |
 | `--safe-download-concurrency <N>` | `3` | 多文件并发下载上限 |
 | `--safe-download-chunks <N>` | `6` | 单文件 Range 分片并行下载路数 |
-| `--safe-version` | — | 打印 `Safe-ComfyUI 0.6.0` 后退出 |
+| `--safe-version` | — | 打印 `Safe-ComfyUI 0.7.0` 后退出 |
 
 ---
 

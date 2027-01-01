@@ -29,7 +29,7 @@ from safe_comfyui import model_hub, model_hub_routes, redactor, repo_providers, 
 
 
 def test_version_and_cli_token_redaction():
-    assert safe_comfyui.__version__ == "0.6.0"
+    assert safe_comfyui.__version__ == "0.7.0"
 
     parsed = comfy.cli_args.parser.parse_args([
         "--safe-hf-token", "hf_TEST_SECRET_TOKEN_123456",

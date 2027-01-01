@@ -121,11 +121,15 @@ class ChinesePromptTranslate(Transformer):
         return "(" + "".join(args) + ")"
 
     def weak_emphasis(self, *args):
-        print('weak_emphasis:', args)
+        from safe_comfyui import is_safe_mode
+        if not is_safe_mode():
+            print('weak_emphasis:', args)
         return "[" + "".join(args) + "]"
 
     def embedding(self, *args):
-        print('prompt embedding', args[0])
+        from safe_comfyui import is_safe_mode
+        if not is_safe_mode():
+            print('prompt embedding', args[0])
         if len(args) == 1:
             embedding_name = str(args[0])
             return f"embedding:{embedding_name}"
@@ -158,7 +162,9 @@ class ChinesePromptTranslate(Transformer):
         return f"({translated_word}:{str(number).strip()})"
 
     def schedule(self, *args):
-        print('prompt schedule', args)
+        from safe_comfyui import is_safe_mode
+        if not is_safe_mode():
+            print('prompt schedule', args)
         data = [str(arg).strip() for arg in args]
 
         return f"[{':'.join(data)}]"

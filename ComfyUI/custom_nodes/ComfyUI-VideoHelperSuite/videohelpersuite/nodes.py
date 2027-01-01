@@ -287,102 +287,138 @@ def tensor_to_bytes(tensor):
     return tensor_to_int(tensor, 8).astype(np.uint8)
 
 def ffmpeg_process(args, video_format, video_metadata, file_path, env):
+    import shutil
+    from .safe_vhs import vhs_make_temp_dir, vhs_seal_file
+    from safe_comfyui import is_safe_mode, should_strip_metadata
 
     res = None
     frame_data = yield
     total_frames_output = 0
-    if video_format.get('save_metadata', 'False') != 'False':
-        os.makedirs(folder_paths.get_temp_directory(), exist_ok=True)
-        metadata_path = os.path.join(folder_paths.get_temp_directory(), "metadata.txt")
-        #metadata from file should  escape = ; # \ and newline
-        def escape_ffmpeg_metadata(key, value):
-            value = str(value)
-            value = value.replace("\\","\\\\")
-            value = value.replace(";","\\;")
-            value = value.replace("#","\\#")
-            value = value.replace("=","\\=")
-            value = value.replace("\n","\\\n")
-            return f"{key}={value}"
+    _out_tmp_dir = vhs_make_temp_dir("safe_vhs_out_") if is_safe_mode() else None
+    _target_path = os.path.join(_out_tmp_dir, os.path.basename(file_path)) if _out_tmp_dir else file_path
+    _meta_tmp_dir = None
+    try:
+        if video_format.get('save_metadata', 'False') != 'False' and not should_strip_metadata():
+            _meta_tmp_dir = vhs_make_temp_dir("safe_vhs_meta_")
+            metadata_path = os.path.join(_meta_tmp_dir, "metadata.txt")
+            #metadata from file should  escape = ; # \ and newline
+            def escape_ffmpeg_metadata(key, value):
+                value = str(value)
+                value = value.replace("\\","\\\\")
+                value = value.replace(";","\\;")
+                value = value.replace("#","\\#")
+                value = value.replace("=","\\=")
+                value = value.replace("\n","\\\n")
+                return f"{key}={value}"
 
-        with open(metadata_path, "w") as f:
-            f.write(";FFMETADATA1\n")
-            if "prompt" in video_metadata:
-                f.write(escape_ffmpeg_metadata("prompt", json.dumps(video_metadata["prompt"])) + "\n")
-            if "workflow" in video_metadata:
-                f.write(escape_ffmpeg_metadata("workflow", json.dumps(video_metadata["workflow"])) + "\n")
-            for k, v in video_metadata.items():
-                if k not in ["prompt", "workflow"]:
-                    f.write(escape_ffmpeg_metadata(k, json.dumps(v)) + "\n")
+            with open(metadata_path, "w") as f:
+                f.write(";FFMETADATA1\n")
+                if "prompt" in video_metadata:
+                    f.write(escape_ffmpeg_metadata("prompt", json.dumps(video_metadata["prompt"])) + "\n")
+                if "workflow" in video_metadata:
+                    f.write(escape_ffmpeg_metadata("workflow", json.dumps(video_metadata["workflow"])) + "\n")
+                for k, v in video_metadata.items():
+                    if k not in ["prompt", "workflow"]:
+                        f.write(escape_ffmpeg_metadata(k, json.dumps(v)) + "\n")
 
-        m_args = args[:1] + ["-i", metadata_path] + args[1:] + ["-metadata", "creation_time=now", "-movflags", "use_metadata_tags"]
-        with subprocess.Popen(m_args + [file_path], stderr=subprocess.PIPE,
-                              stdin=subprocess.PIPE, env=env) as proc:
-            try:
-                while frame_data is not None:
-                    proc.stdin.write(frame_data)
-                    #TODO: skip flush for increased speed
-                    frame_data = yield
-                    total_frames_output+=1
-                proc.stdin.flush()
-                proc.stdin.close()
-                res = proc.stderr.read()
-            except BrokenPipeError as e:
-                err = proc.stderr.read()
-                #Check if output file exists. If it does, the re-execution
-                #will also fail. This obscures the cause of the error
-                #and seems to never occur concurrent to the metadata issue
-                if os.path.exists(file_path):
+            m_args = args[:1] + ["-i", metadata_path] + args[1:] + ["-metadata", "creation_time=now", "-movflags", "use_metadata_tags"]
+            with subprocess.Popen(m_args + [_target_path], stderr=subprocess.PIPE,
+                                  stdin=subprocess.PIPE, env=env) as proc:
+                try:
+                    while frame_data is not None:
+                        proc.stdin.write(frame_data)
+                        #TODO: skip flush for increased speed
+                        frame_data = yield
+                        total_frames_output+=1
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                    res = proc.stderr.read()
+                except BrokenPipeError as e:
+                    err = proc.stderr.read()
+                    if os.path.exists(_target_path):
+                        raise Exception("An error occurred in the ffmpeg subprocess:\n" \
+                                + err.decode(*ENCODE_ARGS))
+                    print(err.decode(*ENCODE_ARGS), end="", file=sys.stderr)
+                    logger.warn("An error occurred when saving with metadata")
+        if res != b'':
+            with subprocess.Popen(args + [_target_path], stderr=subprocess.PIPE,
+                                  stdin=subprocess.PIPE, env=env) as proc:
+                try:
+                    while frame_data is not None:
+                        proc.stdin.write(frame_data)
+                        frame_data = yield
+                        total_frames_output+=1
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                    res = proc.stderr.read()
+                except BrokenPipeError as e:
+                    res = proc.stderr.read()
                     raise Exception("An error occurred in the ffmpeg subprocess:\n" \
-                            + err.decode(*ENCODE_ARGS))
-                #Res was not set
-                print(err.decode(*ENCODE_ARGS), end="", file=sys.stderr)
-                logger.warn("An error occurred when saving with metadata")
-    if res != b'':
-        with subprocess.Popen(args + [file_path], stderr=subprocess.PIPE,
-                              stdin=subprocess.PIPE, env=env) as proc:
-            try:
-                while frame_data is not None:
-                    proc.stdin.write(frame_data)
-                    frame_data = yield
-                    total_frames_output+=1
-                proc.stdin.flush()
-                proc.stdin.close()
-                res = proc.stderr.read()
-            except BrokenPipeError as e:
-                res = proc.stderr.read()
-                raise Exception("An error occurred in the ffmpeg subprocess:\n" \
-                        + res.decode(*ENCODE_ARGS))
+                            + res.decode(*ENCODE_ARGS))
+        if _out_tmp_dir is not None:
+            if "%" in os.path.basename(_target_path):
+                dest_dir = os.path.dirname(file_path)
+                for fname in sorted(os.listdir(_out_tmp_dir)):
+                    src_f = os.path.join(_out_tmp_dir, fname)
+                    if os.path.isfile(src_f):
+                        vhs_seal_file(src_f, os.path.join(dest_dir, fname))
+            elif os.path.exists(_target_path):
+                vhs_seal_file(_target_path, file_path)
+    finally:
+        if _meta_tmp_dir is not None:
+            shutil.rmtree(_meta_tmp_dir, ignore_errors=True)
+        if _out_tmp_dir is not None:
+            shutil.rmtree(_out_tmp_dir, ignore_errors=True)
     yield total_frames_output
     if len(res) > 0:
         print(res.decode(*ENCODE_ARGS), end="", file=sys.stderr)
 
 def gifski_process(args, dimensions, frame_rate, video_format, file_path, env):
+    import shutil
+    from .safe_vhs import vhs_make_temp_dir, vhs_seal_file
+    from safe_comfyui import is_safe_mode
+
     frame_data = yield
-    with subprocess.Popen(args + video_format['main_pass'] + ['-f', 'yuv4mpegpipe', '-'],
-                          stderr=subprocess.PIPE, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, env=env) as procff:
-        with subprocess.Popen([gifski_path] + video_format['gifski_pass']
-                              + ['-W', f'{dimensions[0]}', '-H', f'{dimensions[1]}']
-                              + ['-r', f'{frame_rate}']
-                              + ['-q', '-o', file_path, '-'], stderr=subprocess.PIPE,
-                              stdin=procff.stdout, stdout=subprocess.PIPE,
-                              env=env) as procgs:
-            try:
-                while frame_data is not None:
-                    procff.stdin.write(frame_data)
-                    frame_data = yield
-                procff.stdin.flush()
-                procff.stdin.close()
-                resff = procff.stderr.read()
-                resgs = procgs.stderr.read()
-                outgs = procgs.stdout.read()
-            except BrokenPipeError as e:
-                procff.stdin.close()
-                resff = procff.stderr.read()
-                resgs = procgs.stderr.read()
-                raise Exception("An error occurred while creating gifski output\n" \
-                        + "Make sure you are using gifski --version >=1.32.0\nffmpeg: " \
-                        + resff.decode(*ENCODE_ARGS) + '\ngifski: ' + resgs.decode(*ENCODE_ARGS))
+    _out_tmp_dir = vhs_make_temp_dir("safe_vhs_gifski_") if is_safe_mode() else None
+    _target_path = os.path.join(_out_tmp_dir, os.path.basename(file_path)) if _out_tmp_dir else file_path
+    try:
+        with subprocess.Popen(args + video_format['main_pass'] + ['-f', 'yuv4mpegpipe', '-'],
+                              stderr=subprocess.PIPE, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, env=env) as procff:
+            with subprocess.Popen([gifski_path] + video_format['gifski_pass']
+                                  + ['-W', f'{dimensions[0]}', '-H', f'{dimensions[1]}']
+                                  + ['-r', f'{frame_rate}']
+                                  + ['-q', '-o', _target_path, '-'], stderr=subprocess.PIPE,
+                                  stdin=procff.stdout, stdout=subprocess.PIPE,
+                                  env=env) as procgs:
+                try:
+                    while frame_data is not None:
+                        procff.stdin.write(frame_data)
+                        frame_data = yield
+                    procff.stdin.flush()
+                    procff.stdin.close()
+                    resff = procff.stderr.read()
+                    resgs = procgs.stderr.read()
+                    outgs = procgs.stdout.read()
+                except BrokenPipeError as e:
+                    procff.stdin.close()
+                    resff = procff.stderr.read()
+                    resgs = procgs.stderr.read()
+                    raise Exception("An error occurred while creating gifski output\n" \
+                            + "Make sure you are using gifski --version >=1.32.0\nffmpeg: " \
+                            + resff.decode(*ENCODE_ARGS) + '\ngifski: ' + resgs.decode(*ENCODE_ARGS))
+        if _out_tmp_dir is not None:
+            if "%" in os.path.basename(_target_path):
+                dest_dir = os.path.dirname(file_path)
+                for fname in sorted(os.listdir(_out_tmp_dir)):
+                    src_f = os.path.join(_out_tmp_dir, fname)
+                    if os.path.isfile(src_f):
+                        vhs_seal_file(src_f, os.path.join(dest_dir, fname))
+            elif os.path.exists(_target_path):
+                vhs_seal_file(_target_path, file_path)
+    finally:
+        if _out_tmp_dir is not None:
+            shutil.rmtree(_out_tmp_dir, ignore_errors=True)
     if len(resff) > 0:
         print(resff.decode(*ENCODE_ARGS), end="", file=sys.stderr)
     if len(resgs) > 0:
@@ -505,19 +541,26 @@ class VideoCombine:
         ) = folder_paths.get_save_image_path(filename_prefix, output_dir)
         output_files = []
 
+        from .safe_vhs import vhs_listdir, vhs_save_pil_image, vhs_remove, vhs_make_temp_dir, vhs_materialize_for_read, vhs_seal_file
+        from safe_comfyui import is_safe_mode, should_strip_metadata
+        import shutil as _shutil
+
+        strip_meta = should_strip_metadata()
         metadata = PngInfo()
         video_metadata = {}
-        if prompt is not None:
-            metadata.add_text("prompt", json.dumps(prompt))
-            video_metadata["prompt"] = prompt
         if extra_pnginfo is not None:
-            for x in extra_pnginfo:
-                metadata.add_text(x, json.dumps(extra_pnginfo[x]))
-                video_metadata[x] = extra_pnginfo[x]
             extra_options = extra_pnginfo.get('workflow', {}).get('extra', {})
         else:
             extra_options = {}
-        metadata.add_text("CreationTime", datetime.datetime.now().isoformat(" ")[:19])
+        if not strip_meta:
+            if prompt is not None:
+                metadata.add_text("prompt", json.dumps(prompt))
+                video_metadata["prompt"] = prompt
+            if extra_pnginfo is not None:
+                for x in extra_pnginfo:
+                    metadata.add_text(x, json.dumps(extra_pnginfo[x]))
+                    video_metadata[x] = extra_pnginfo[x]
+            metadata.add_text("CreationTime", datetime.datetime.now().isoformat(" ")[:19])
 
         if meta_batch is not None and unique_id in meta_batch.outputs:
             (counter, output_process) = meta_batch.outputs[unique_id]
@@ -527,7 +570,7 @@ class VideoCombine:
 
             # Loop through the existing files
             matcher = re.compile(f"{re.escape(filename)}_(\\d+)\\D*\\..+", re.IGNORECASE)
-            for existing_file in os.listdir(full_output_folder):
+            for existing_file in vhs_listdir(full_output_folder):
                 # Check if the file matches the expected format
                 match = matcher.fullmatch(existing_file)
                 if match:
@@ -545,9 +588,10 @@ class VideoCombine:
         first_image_file = f"{filename}_{counter:05}.png"
         file_path = os.path.join(full_output_folder, first_image_file)
         if extra_options.get('VHS_MetadataImage', True) != False:
-            Image.fromarray(tensor_to_bytes(first_image)).save(
+            vhs_save_pil_image(
+                Image.fromarray(tensor_to_bytes(first_image)),
                 file_path,
-                pnginfo=metadata,
+                pnginfo=None if strip_meta else metadata,
                 compress_level=4,
             )
         output_files.append(file_path)
@@ -560,10 +604,11 @@ class VideoCombine:
             if format_ext == "gif":
                 image_kwargs['disposal'] = 2
             if format_ext == "webp":
-                #Save timestamp information
-                exif = Image.Exif()
-                exif[ExifTags.IFD.Exif] = {36867: datetime.datetime.now().isoformat(" ")[:19]}
-                image_kwargs['exif'] = exif
+                if not strip_meta:
+                    #Save timestamp information
+                    exif = Image.Exif()
+                    exif[ExifTags.IFD.Exif] = {36867: datetime.datetime.now().isoformat(" ")[:19]}
+                    image_kwargs['exif'] = exif
                 image_kwargs['lossless'] = kwargs.get("lossless", True)
             file = f"{filename}_{counter:05}.{format_ext}"
             file_path = os.path.join(full_output_folder, file)
@@ -575,7 +620,8 @@ class VideoCombine:
                     yield Image.fromarray(tensor_to_bytes(i))
             frames = frames_gen(images)
             # Use pillow directly to save an animated image
-            next(frames).save(
+            vhs_save_pil_image(
+                next(frames),
                 file_path,
                 format=format_ext.upper(),
                 save_all=True,
@@ -753,21 +799,29 @@ class VideoCombine:
                     apad = []
                 else:
                     apad = ["-af", "apad=whole_dur="+str(min_audio_dur)]
-                mux_args = [ffmpeg_path, "-v", "error", "-n", "-i", file_path,
-                            "-ar", str(audio['sample_rate']), "-ac", str(channels),
-                            "-f", "f32le", "-i", "-", "-c:v", "copy"] \
-                            + video_format["audio_pass"] \
-                            + apad + ["-shortest", output_file_with_audio_path]
-
                 audio_data = audio['waveform'].squeeze(0).transpose(0,1) \
                         .numpy().tobytes()
-                merge_filter_args(mux_args, '-af')
+                _mux_tmp_dir = vhs_make_temp_dir("safe_vhs_mux_") if is_safe_mode() else None
+                _mux_out_path = os.path.join(_mux_tmp_dir, output_file_with_audio) if _mux_tmp_dir else output_file_with_audio_path
                 try:
-                    res = subprocess.run(mux_args, input=audio_data,
-                                         env=env, capture_output=True, check=True)
-                except subprocess.CalledProcessError as e:
-                    raise Exception("An error occured in the ffmpeg subprocess:\n" \
-                            + e.stderr.decode(*ENCODE_ARGS))
+                    with vhs_materialize_for_read(file_path) as mat_in:
+                        mux_args = [ffmpeg_path, "-v", "error", "-n", "-i", mat_in,
+                                    "-ar", str(audio['sample_rate']), "-ac", str(channels),
+                                    "-f", "f32le", "-i", "-", "-c:v", "copy"] \
+                                    + video_format["audio_pass"] \
+                                    + apad + ["-shortest", _mux_out_path]
+                        merge_filter_args(mux_args, '-af')
+                        try:
+                            res = subprocess.run(mux_args, input=audio_data,
+                                                 env=env, capture_output=True, check=True)
+                        except subprocess.CalledProcessError as e:
+                            raise Exception("An error occured in the ffmpeg subprocess:\n" \
+                                    + e.stderr.decode(*ENCODE_ARGS))
+                    if _mux_tmp_dir is not None and os.path.exists(_mux_out_path):
+                        vhs_seal_file(_mux_out_path, output_file_with_audio_path)
+                finally:
+                    if _mux_tmp_dir is not None:
+                        _shutil.rmtree(_mux_tmp_dir, ignore_errors=True)
                 if res.stderr:
                     print(res.stderr.decode(*ENCODE_ARGS), end="", file=sys.stderr)
                 output_files.append(output_file_with_audio_path)
@@ -776,8 +830,7 @@ class VideoCombine:
                 file = output_file_with_audio
         if extra_options.get('VHS_KeepIntermediate', True) == False:
             for intermediate in output_files[1:-1]:
-                if os.path.exists(intermediate):
-                    os.remove(intermediate)
+                vhs_remove(intermediate)
         preview = {
                 "filename": file,
                 "subfolder": subfolder,
@@ -833,10 +886,11 @@ class LoadAudio:
 class LoadAudioUpload:
     @classmethod
     def INPUT_TYPES(s):
+        from .safe_vhs import vhs_listdir, vhs_isfile
         input_dir = folder_paths.get_input_directory()
         files = []
-        for f in os.listdir(input_dir):
-            if os.path.isfile(os.path.join(input_dir, f)):
+        for f in vhs_listdir(input_dir):
+            if vhs_isfile(os.path.join(input_dir, f)):
                 file_parts = f.split('.')
                 if len(file_parts) > 1 and (file_parts[-1] in audio_extensions):
                     files.append(f)
@@ -981,8 +1035,8 @@ class PruneOutputs:
                     pass
             if not in_output_dir:
                 raise Exception("Tried to prune output from invalid directory: " + file)
-            if os.path.exists(real_file):
-                os.remove(real_file)
+            from .safe_vhs import vhs_remove
+            vhs_remove(real_file)
         return ()
 
 class BatchManager:

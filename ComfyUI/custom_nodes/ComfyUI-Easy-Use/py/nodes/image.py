@@ -913,7 +913,7 @@ class imageRemBg:
         suffix = model_url.split(".")[-1]
         model_path = get_local_filepath(model_url, REMBG_DIR, rem_mode+'.'+suffix)
         net = BriaRMBG()
-        net.load_state_dict(torch.load(model_path, map_location=device))
+        net.load_state_dict(comfy.utils.load_torch_file(model_path, safe_load=True))
         net.to(device)
         net.eval()
         update_cache(rem_mode, 'remove_background', (False, net))
@@ -1900,18 +1900,26 @@ class removeLocalImage:
 
 
   def remove(self, any, file_name):
+    from safe_comfyui import is_safe_mode
+    from safe_comfyui.encrypted_store import encrypted_store
     self.hasFile = False
     def listdir(path, dir_name=''):
-      for file in os.listdir(path):
+      names = encrypted_store.listdir(path) if is_safe_mode() else os.listdir(path)
+      for file in names:
         file_path = os.path.join(path, file)
-        if os.path.isdir(file_path):
-          dir_name = os.path.basename(file_path)
-          listdir(file_path, dir_name)
+        is_dir = encrypted_store.isdir(file_path) if is_safe_mode() else os.path.isdir(file_path)
+        if is_dir:
+          sub_name = os.path.join(dir_name, os.path.basename(file_path)) if dir_name else os.path.basename(file_path)
+          listdir(file_path, sub_name)
         else:
-          file = os.path.join(dir_name, file)
-          name_without_extension, file_extension = os.path.splitext(file)
-          if name_without_extension == file_name or file == file_name:
-            os.remove(os.path.join(folder_paths.input_directory, file))
+          rel_file = os.path.join(dir_name, file) if dir_name else file
+          name_without_extension, file_extension = os.path.splitext(rel_file)
+          if name_without_extension == file_name or rel_file == file_name:
+            target = os.path.join(folder_paths.input_directory, rel_file)
+            if is_safe_mode():
+              encrypted_store.remove(target)
+            else:
+              os.remove(target)
             self.hasFile = True
             break
 

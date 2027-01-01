@@ -77,6 +77,15 @@ def target_size(width, height, custom_width, custom_height, downscale_ratio=8) -
 
 def cv_frame_generator(video, force_rate, frame_load_cap, skip_first_frames,
                        select_every_nth, meta_batch=None, unique_id=None):
+    from .safe_vhs import vhs_materialize_for_read
+    with vhs_materialize_for_read(video) as mat_video:
+        yield from _cv_frame_generator_impl(
+            mat_video, force_rate, frame_load_cap, skip_first_frames,
+            select_every_nth, meta_batch=meta_batch, unique_id=unique_id,
+        )
+
+def _cv_frame_generator_impl(video, force_rate, frame_load_cap, skip_first_frames,
+                       select_every_nth, meta_batch=None, unique_id=None):
     video_cap = cv2.VideoCapture(video)
     if not video_cap.isOpened() or not video_cap.grab():
         raise ValueError(f"{video} could not be loaded with cv.")
@@ -169,6 +178,17 @@ def cv_frame_generator(video, force_rate, frame_load_cap, skip_first_frames,
         yield prev_frame
 
 def ffmpeg_frame_generator(video, force_rate, frame_load_cap, start_time,
+                           custom_width, custom_height, downscale_ratio=8,
+                           meta_batch=None, unique_id=None):
+    from .safe_vhs import vhs_materialize_for_read
+    with vhs_materialize_for_read(video) as mat_video:
+        yield from _ffmpeg_frame_generator_impl(
+            mat_video, force_rate, frame_load_cap, start_time,
+            custom_width, custom_height, downscale_ratio=downscale_ratio,
+            meta_batch=meta_batch, unique_id=unique_id,
+        )
+
+def _ffmpeg_frame_generator_impl(video, force_rate, frame_load_cap, start_time,
                            custom_width, custom_height, downscale_ratio=8,
                            meta_batch=None, unique_id=None):
     args_input = ["-i", video]
@@ -424,10 +444,11 @@ def load_video(meta_batch=None, unique_id=None, memory_limit_mb=None, vae=None,
 class LoadVideoUpload:
     @classmethod
     def INPUT_TYPES(s):
+        from .safe_vhs import vhs_listdir, vhs_isfile
         input_dir = folder_paths.get_input_directory()
         files = []
-        for f in os.listdir(input_dir):
-            if os.path.isfile(os.path.join(input_dir, f)):
+        for f in vhs_listdir(input_dir):
+            if vhs_isfile(os.path.join(input_dir, f)):
                 file_parts = f.split('.')
                 if len(file_parts) > 1 and (file_parts[-1].lower() in video_extensions):
                     files.append(f)
@@ -523,10 +544,11 @@ class LoadVideoPath:
 class LoadVideoFFmpegUpload:
     @classmethod
     def INPUT_TYPES(s):
+        from .safe_vhs import vhs_listdir, vhs_isfile
         input_dir = folder_paths.get_input_directory()
         files = []
-        for f in os.listdir(input_dir):
-            if os.path.isfile(os.path.join(input_dir, f)):
+        for f in vhs_listdir(input_dir):
+            if vhs_isfile(os.path.join(input_dir, f)):
                 file_parts = f.split('.')
                 if len(file_parts) > 1 and (file_parts[-1].lower() in video_extensions):
                     files.append(f)
