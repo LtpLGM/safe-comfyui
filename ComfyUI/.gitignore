@@ -9,6 +9,16 @@ __pycache__/
 !/custom_nodes/example_node.py.example
 !/custom_nodes/ComfyUI-GGUF/
 !/custom_nodes/ComfyUI-GGUF/**
+!/custom_nodes/ComfyUI-Easy-Use/
+!/custom_nodes/ComfyUI-Easy-Use/**
+!/custom_nodes/ComfyUI-VideoHelperSuite/
+!/custom_nodes/ComfyUI-VideoHelperSuite/**
+!/custom_nodes/ComfyUI-llama-cpp/
+!/custom_nodes/ComfyUI-llama-cpp/**
+!/custom_nodes/ComfyUI-DD-Translation/
+!/custom_nodes/ComfyUI-DD-Translation/**
+!/custom_nodes/ComfyUI-qwenmultiangle/
+!/custom_nodes/ComfyUI-qwenmultiangle/**
 extra_model_paths.yaml
 /.vs
 .vscode/

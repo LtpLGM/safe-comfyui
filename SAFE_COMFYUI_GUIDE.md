@@ -1,6 +1,6 @@
 # Safe-ComfyUI 反平台审查加固说明与使用指南
 
-- **加固模块版本**：`safe_comfyui v0.5.0`
+- **加固模块版本**：`safe_comfyui v0.6.0`
 - **基线版本**：ComfyUI `0.50.0`（commit `efec4b05cdedf766eaa4cb76135dc22fc35a6a48`）
 - **内置默认对称密码**：`114514`（明文内建于程序，用于反制自动化巡查与反哈希；产物/日志/权重按不同密钥域派生，开箱即用、跨重启无缝读取）
 - **加密格式版本**：
@@ -26,14 +26,16 @@
    source .venv/bin/activate
    ```
 2. 按硬件环境安装官方 PyTorch（GPU CUDA 版或 CPU 版）。
-3. 安装 ComfyUI 依赖（显式使用 PyPI 官方源）：
+3. 安装 ComfyUI 与内置插件依赖（显式使用 PyPI 官方源）：
    ```bash
    pip install -i https://pypi.org/simple -r ComfyUI/requirements.txt
+   # 按服务器 CUDA 版本安装 llama-cpp-python（cu130 / cu128 / cu131）：
+   pip install -i https://pypi.org/simple -r ComfyUI/custom_nodes/ComfyUI-llama-cpp/requirements_cu130.txt
    ```
 4. 验证版本号：
    ```bash
    python ComfyUI/main.py --safe-version
-   # 输出: Safe-ComfyUI 0.5.0 (ComfyUI 0.50.0)
+   # 输出: Safe-ComfyUI 0.6.0 (ComfyUI 0.50.0)
    ```
 
 ---
@@ -69,6 +71,12 @@
 - `ComfyUI/safe_comfyui/model_hub_routes.py`：模型仓库 HTTP API 路由
 - `ComfyUI/safe_comfyui/web/model_hub.js` & `model_hub.css`：ComfyUI 侧边栏「模型仓库」前端选项卡扩展
 - `ComfyUI/custom_nodes/ComfyUI-GGUF/`：内置安全加固版 `ComfyUI-GGUF` 插件（支持明文 `.gguf`、`SENC` 加密 `.senc` 及 `SCFS` 加密 `.gguf` 纯内存解密加载）
+- `ComfyUI/custom_nodes/ComfyUI-Easy-Use/`：内置 `ComfyUI-Easy-Use` 工作流效率套件
+- `ComfyUI/custom_nodes/ComfyUI-VideoHelperSuite/`：内置 `ComfyUI-VideoHelperSuite` 视频/音频/图像序列处理插件
+- `ComfyUI/custom_nodes/ComfyUI-llama-cpp/`：内置 `ComfyUI-llama-cpp`（`lihaoyun6`）本地 GGUF LLM/VLM 多模态推理插件（模型目录 `ComfyUI/models/LLM`）
+- `ComfyUI/custom_nodes/ComfyUI-DD-Translation/`：内置 `ComfyUI-DD-Translation` 简体中文界面与第三方节点翻译插件
+- `ComfyUI/custom_nodes/ComfyUI-qwenmultiangle/`：内置 Qwen-Image 3D 交互式变角度/多角度相机控制插件（含中文翻译与示例工作流）
+- `workflows/qwen-image-2.1/` & `workflows/qwen-image-2511/`：Qwen-Image 2.1 与 Qwen-Image-Edit 2511 官方示例工作流与模型说明
 - `scripts/safe_crypto.py`：一键与目录通配符批量加解密工具（支持权重/产物/工作流/日志）
 - `safe_crypto.bat`：Windows 快捷入口（双击可进入中文交互式一键菜单，也支持直接传命令行参数）
 
@@ -121,7 +129,7 @@ python ComfyUI/main.py --safe-io-mode memory --listen 0.0.0.0 --port 8188
 | `--safe-primary-repo-revision` | 默认分支 | 主远程仓库分支/Revision |
 | `--safe-download-concurrency <N>` | `3` | 多文件并发下载上限 |
 | `--safe-download-chunks <N>` | `6` | 单文件 Range 分片并行下载路数 |
-| `--safe-version` | — | 打印 `Safe-ComfyUI 0.5.0` 后退出 |
+| `--safe-version` | — | 打印 `Safe-ComfyUI 0.6.0` 后退出 |
 
 ---
 

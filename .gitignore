@@ -9,6 +9,7 @@ __pycache__/
 
 # Local secrets, tunnels, TLS keys & runtime logs
 frpc.toml
+frpc.exe
 *.key
 *.pem
 *.crt

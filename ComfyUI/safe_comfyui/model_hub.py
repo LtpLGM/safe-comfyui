@@ -56,6 +56,7 @@ _PRIORITY_CATEGORIES = (
     "model_patches",
     "audio_encoders",
     "vae_approx",
+    "LLM",
 )
 
 DEFAULT_CHUNK_THRESHOLD_BYTES = 16 * 1024 * 1024  # 16 MiB

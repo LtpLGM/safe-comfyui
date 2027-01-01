@@ -1,0 +1,175 @@
+{
+  "llama_cpp_model_loader": {
+    "display_name": "Llama-cpp 模型加载器",
+    "inputs": {
+      "model": { "name": "模型文件" },
+      "mmproj": { "name": "视觉投影权重 (mmproj)" },
+      "chat_handler": { "name": "对话处理器 (Chat Handler)" },
+      "n_ctx": { "name": "上下文长度 (n_ctx)" },
+      "vram_limit": { "name": "显存上限 (GB, -1不限)" },
+      "image_min_tokens": { "name": "图像最小 Token 数" },
+      "image_max_tokens": { "name": "图像最大 Token 数" },
+      "load_mtp": { "name": "加载 MTP 投机头" }
+    },
+    "outputs": {
+      "0": { "name": "Llama 模型" }
+    }
+  },
+  "llama_cpp_instruct_adv": {
+    "display_name": "Llama-cpp 指令推理",
+    "inputs": {
+      "llama_model": { "name": "Llama 模型" },
+      "preset_prompt": { "name": "预设提示词" },
+      "custom_prompt": { "name": "自定义提示词" },
+      "system_prompt": { "name": "系统提示词" },
+      "inference_mode": { "name": "推理模式" },
+      "max_frames": { "name": "最大视频帧数" },
+      "max_size": { "name": "图像最大尺寸" },
+      "seed": { "name": "随机种子" },
+      "force_offload": { "name": "推理后强制卸载" },
+      "save_states": { "name": "保存对话状态" },
+      "parameters": { "name": "采样参数" },
+      "images": { "name": "输入图像" },
+      "queue_handler": { "name": "队列控制" }
+    },
+    "outputs": {
+      "0": { "name": "输出文本" },
+      "1": { "name": "输出文本列表" },
+      "2": { "name": "状态 ID" }
+    }
+  },
+  "llama_cpp_parameters": {
+    "display_name": "Llama-cpp 采样参数",
+    "inputs": {
+      "max_tokens": { "name": "最大生成 Token 数" },
+      "top_k": { "name": "Top-K" },
+      "top_p": { "name": "Top-P" },
+      "min_p": { "name": "Min-P" },
+      "typical_p": { "name": "Typical-P" },
+      "temperature": { "name": "温度 (Temperature)" },
+      "repeat_penalty": { "name": "重复惩罚" },
+      "frequency_penalty": { "name": "频率惩罚" },
+      "present_penalty": { "name": "存在惩罚" },
+      "mirostat_mode": { "name": "Mirostat 模式" },
+      "mirostat_eta": { "name": "Mirostat Eta" },
+      "mirostat_tau": { "name": "Mirostat Tau" },
+      "state_uid": { "name": "状态 ID" }
+    },
+    "outputs": {
+      "0": { "name": "采样参数" }
+    }
+  },
+  "llama_cpp_unload_model": {
+    "display_name": "Llama-cpp 卸载模型",
+    "inputs": {
+      "any": { "name": "任意输入" }
+    },
+    "outputs": {
+      "0": { "name": "任意输出" }
+    }
+  },
+  "llama_cpp_clean_states": {
+    "display_name": "Llama-cpp 清理对话状态",
+    "inputs": {
+      "any": { "name": "任意输入" },
+      "state_uid": { "name": "状态 ID" }
+    },
+    "outputs": {
+      "0": { "name": "任意输出" }
+    }
+  },
+  "llama_cpp_text_encoder": {
+    "display_name": "Llama-cpp 文本编码器 (测试版)",
+    "inputs": {
+      "llama_model": { "name": "Llama 模型" },
+      "prompt": { "name": "提示词" },
+      "type": { "name": "编码器类型" },
+      "force_offload": { "name": "编码后强制卸载" }
+    },
+    "outputs": {
+      "0": { "name": "条件 (CONDITIONING)" }
+    }
+  },
+  "PromptEnhancerPreset": {
+    "display_name": "提示词扩写预设",
+    "inputs": {
+      "preset": { "name": "预设模板" }
+    },
+    "outputs": {
+      "0": { "name": "系统提示词" }
+    }
+  },
+  "parse_json_node": {
+    "display_name": "解析 JSON",
+    "inputs": {
+      "input": { "name": "JSON 文本" },
+      "key": { "name": "键名 (Key)" },
+      "default": { "name": "默认值" }
+    },
+    "outputs": {
+      "0": { "name": "任意值" },
+      "1": { "name": "字符串" },
+      "2": { "name": "整数" },
+      "3": { "name": "浮点数" },
+      "4": { "name": "布尔值" }
+    }
+  },
+  "json_to_bbox": {
+    "display_name": "JSON 转检测框 (BBoxes)",
+    "inputs": {
+      "json": { "name": "JSON 文本" },
+      "mode": { "name": "坐标模式" },
+      "label": { "name": "筛选标签" },
+      "image": { "name": "参考图像" }
+    },
+    "outputs": {
+      "0": { "name": "检测框列表 (BBoxes)" },
+      "1": { "name": "裁剪图像列表" }
+    }
+  },
+  "bbox_to_segs": {
+    "display_name": "检测框转 SEGS",
+    "inputs": {
+      "bboxes": { "name": "检测框列表 (BBoxes)" },
+      "image": { "name": "参考图像" },
+      "dilation": { "name": "膨胀像素" },
+      "feather": { "name": "羽化像素" }
+    },
+    "outputs": {
+      "0": { "name": "SEGS" }
+    }
+  },
+  "bbox_to_mask": {
+    "display_name": "检测框转遮罩 (MASK)",
+    "inputs": {
+      "bboxes": { "name": "检测框列表 (BBoxes)" },
+      "image": { "name": "参考图像" },
+      "dilation": { "name": "膨胀像素" },
+      "feather": { "name": "羽化像素" }
+    },
+    "outputs": {
+      "0": { "name": "遮罩 (MASK)" }
+    }
+  },
+  "bboxes_to_bbox": {
+    "display_name": "提取单个检测框 (BBox)",
+    "inputs": {
+      "bboxes": { "name": "检测框列表 (BBoxes)" },
+      "image_index": { "name": "图像索引" },
+      "bbox_index": { "name": "检测框索引" }
+    },
+    "outputs": {
+      "0": { "name": "单个检测框 (BBox)" }
+    }
+  },
+  "remove_code_block": {
+    "display_name": "解包代码块",
+    "inputs": {
+      "input": { "name": "输入文本" },
+      "label": { "name": "代码块标签" }
+    },
+    "outputs": {
+      "0": { "name": "解包文本" }
+    }
+  }
+}

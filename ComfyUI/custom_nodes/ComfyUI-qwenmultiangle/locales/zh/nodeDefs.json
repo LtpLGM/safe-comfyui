@@ -1,0 +1,53 @@
+{
+  "QwenMultiangleCameraNode": {
+    "display_name": "Qwen 多角度相机控制 (3D)",
+    "description": "交互式 3D 视角球与相机角度控制节点，输出适配 Qwen-Image 多角度 LoRA 的视角提示词",
+    "inputs": {
+      "horizontal_angle": {
+        "name": "水平方位角 (0-360°)",
+        "tooltip": "相机水平旋转角度（0°=正面，90°=右侧，180°=背面，270°=左侧）"
+      },
+      "vertical_angle": {
+        "name": "垂直仰俯角 (-30°~60°)",
+        "tooltip": "相机俯仰角度（负值为仰拍，0°为平视，正值为俯拍）"
+      },
+      "zoom": {
+        "name": "景别 / 缩放 (0-10)",
+        "tooltip": "相机距离（0=远景/广角，5=中景，10=特写）"
+      },
+      "default_prompts": {
+        "name": "默认提示词",
+        "tooltip": "兼容旧工作流保留项"
+      },
+      "camera_view": {
+        "name": "相机视角预览",
+        "tooltip": "切换 3D 预览窗口为相机透视视角"
+      },
+      "image": {
+        "name": "参考图像",
+        "tooltip": "可选：输入参考图像显示在 3D 场景中央"
+      }
+    },
+    "outputs": {
+      "0": { "name": "视角提示词" },
+      "1": { "name": "相机参数" }
+    }
+  },
+  "QwenMultiangleCameraTranslateNode": {
+    "display_name": "Qwen 多角度相机术语翻译",
+    "description": "按内置相机术语表将视角提示词翻译为目标语言，其余文本原样保留",
+    "inputs": {
+      "prompt": {
+        "name": "提示词",
+        "tooltip": "包含相机视角术语的提示词文本（可连接自多角度相机节点）"
+      },
+      "target_language": {
+        "name": "目标语言",
+        "tooltip": "选择要翻译成的目标语言；选择 English 则原样透传"
+      }
+    },
+    "outputs": {
+      "0": { "name": "翻译后提示词" }
+    }
+  }
+}

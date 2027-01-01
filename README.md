@@ -1,6 +1,6 @@
 # Safe-ComfyUI
 
-**Safe-ComfyUI**（当前版本：`v0.5.0`）是基于官方 [ComfyUI](https://github.com/comfyanonymous/ComfyUI)（`0.50.0`）的个人隐私与存储安全加固版本，面向不可信云主机环境下的个人部署场景，提供产物密文持久化、全类型产物元数据注入、加密日志落盘、控制台脱敏、权重反哈希对称加密（支持 safetensors/torch/GGUF）、内置加固版 `ComfyUI-GGUF` 插件、强制 HTTPS 访问，以及侧边栏多平台/Civitai 并行权重拉取与主远程仓库双向同步，同时保留完整的工作流保存与日常使用体验。
+**Safe-ComfyUI**（当前版本：`v0.6.0`）是基于官方 [ComfyUI](https://github.com/comfyanonymous/ComfyUI)（`0.50.0`）的个人隐私与存储安全加固版本，面向不可信云主机环境下的个人部署场景，提供产物密文持久化、全类型产物元数据注入、加密日志落盘、控制台脱敏、权重反哈希对称加密（支持 safetensors/torch/GGUF）、内置加固版 `ComfyUI-GGUF` 插件、强制 HTTPS 访问，以及侧边栏多平台/Civitai 并行权重拉取与主远程仓库双向同步，同时保留完整的工作流保存与日常使用体验。
 
 ---
 
@@ -18,9 +18,12 @@
 
 ---
 
-## 核心特性（v0.5.0）
+## 核心特性（v0.6.0）
 
-- **内置安全加固版 `ComfyUI-GGUF` 插件（v0.5.0 新增）**：
+- **内置常用插件与 Qwen-Image 2.1 / 2511 框架及官方工作流（v0.6.0 新增）**：
+  - 集成 `ComfyUI-Easy-Use`、`ComfyUI-VideoHelperSuite`、`ComfyUI-llama-cpp`（`lihaoyun6/ComfyUI-llama-cpp`，支持 `ComfyUI/models/LLM` 本地 GGUF LLM/VLM 推理与提示词扩写；侧边栏模型仓库已加入 `LLM` 分类）、`ComfyUI-qwenmultiangle`（Qwen-Image 3D 多角度相机控制插件）以及 `ComfyUI-DD-Translation` 中文翻译插件（并已补全 `ComfyUI-llama-cpp` 与 `ComfyUI-qwenmultiangle` 的 `locales/zh` 简体中文翻译）。
+  - 验证并归档 ComfyUI `0.50.0` 原生 **Qwen-Image 2.1** 与 **Qwen-Image-Edit 2511** 框架及全部官方示例工作流至 [`workflows/`](workflows/README.md)（亦可在 ComfyUI 侧边栏模板库直接打开）。
+- **内置安全加固版 `ComfyUI-GGUF` 插件（v0.5.0）**：
   - 集成 `ComfyUI/custom_nodes/ComfyUI-GGUF`（`UnetLoaderGGUF`、`UnetLoaderGGUFAdvanced`、`CLIPLoaderGGUF`、`Dual/Triple/QuadrupleCLIPLoaderGGUF`），`gguf` 与 `protobuf` 已写入 `ComfyUI/requirements.txt`。
   - 扩展 `SENC v1.0.0` 支持对 `.gguf` 权重进行流式乱序分块 ChaCha20-Poly1305 反哈希加密（`safe_crypto.py` 及侧边栏「加密上传 `.senc`」均自动适配）；`ComfyUI-GGUF` 加载器支持原生 `.gguf`、`SENC` 加密 `.senc` 与 `SCFS` 密文 `.gguf` 纯内存透明解密加载，硬盘不落明文。
 - **全产物元数据完整写入（v0.5.0 补全）**：
@@ -51,10 +54,18 @@ python -m venv .venv
 
 # 2. 按硬件环境安装官方 PyTorch（CUDA 或 CPU 版）
 
-# 3. 安装依赖（建议使用官方 PyPI 源）
+# 3. 安装核心与内置插件依赖（建议使用官方 PyPI 源）
 pip install -i https://pypi.org/simple -r ComfyUI/requirements.txt
 
-# 4. 确认版本
+# 4. 按服务器 CUDA 版本安装 ComfyUI-llama-cpp 对应的 llama-cpp-python 预编译轮子
+# CUDA 13.0 (cu130):
+pip install -i https://pypi.org/simple -r ComfyUI/custom_nodes/ComfyUI-llama-cpp/requirements_cu130.txt
+# CUDA 12.8 (cu128):
+# pip install -i https://pypi.org/simple -r ComfyUI/custom_nodes/ComfyUI-llama-cpp/requirements.txt
+# CUDA 13.1 (cu131):
+# pip install -i https://pypi.org/simple -r ComfyUI/custom_nodes/ComfyUI-llama-cpp/requirements_cu131.txt
+
+# 5. 确认版本
 python ComfyUI/main.py --safe-version
 ```
 

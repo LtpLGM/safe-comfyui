@@ -38,7 +38,7 @@ def _write_sample_gguf(path: Path, arch: str = "flux") -> tuple[dict[str, np.nda
 
 
 def test_version_is_050():
-    assert safe_comfyui.__version__ == "0.5.0"
+    assert safe_comfyui.__version__ == "0.6.0"
 
 
 def test_senc_gguf_roundtrip_and_cli(tmp_path: Path):
