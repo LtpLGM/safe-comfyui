@@ -297,6 +297,17 @@ parser.add_argument("--safe-tls-dir", type=str, default=None, help="Directory fo
 parser.add_argument("--safe-weight-key-file", type=str, default=None, help="Path to UTF-8 passphrase file for decrypting .senc model weights (defaults to built-in passphrase).")
 parser.add_argument("--safe-store-key", type=str, default=None, help="Custom symmetric passphrase for SCFS encrypted files and SCLG encrypted logs (defaults to built-in passphrase).")
 parser.add_argument("--safe-strip-metadata", action="store_true", default=False, help="Strip embedded workflow/prompt metadata from output files even though they are encrypted on disk.")
+parser.add_argument("--safe-hf-token", type=str, default=None, help="HuggingFace access token for reading/downloading/uploading model weights (falls back to HF_TOKEN env var).")
+parser.add_argument("--safe-hf-endpoint", type=str, default=None, help="Custom HuggingFace endpoint/mirror URL, e.g. https://hf-mirror.com (falls back to HF_ENDPOINT env var).")
+parser.add_argument("--safe-ms-token", type=str, default=None, help="ModelScope access token for reading/downloading/uploading model weights (falls back to MODELSCOPE_API_TOKEN env var).")
+parser.add_argument("--safe-github-token", type=str, default=None, help="GitHub personal access token for reading/downloading/uploading model weights (falls back to GITHUB_TOKEN env var).")
+parser.add_argument("--safe-git-token", type=str, default=None, help="Generic Git platform access token (GitLab/Gitea/custom Git).")
+parser.add_argument("--safe-civitai-token", type=str, default=None, help="Civitai API token for civitai.com and civitai.red (falls back to CIVITAI_API_KEY / CIVITAI_TOKEN env var).")
+parser.add_argument("--safe-primary-repo", type=str, default=None, help="Primary remote model repository containing scy_models/ for two-way sync (read-only in UI).")
+parser.add_argument("--safe-primary-repo-provider", type=str, choices=["auto", "huggingface", "modelscope", "github", "git"], default="auto", help="Provider for --safe-primary-repo (default: auto).")
+parser.add_argument("--safe-primary-repo-revision", type=str, default=None, help="Optional branch/revision for --safe-primary-repo.")
+parser.add_argument("--safe-download-concurrency", type=int, default=3, help="Max concurrent model file downloads (default: 3).")
+parser.add_argument("--safe-download-chunks", type=int, default=6, help="Max parallel Range chunks per single large file download (default: 6).")
 parser.add_argument("--safe-version", action="store_true", help="Print Safe-ComfyUI hardening module version and exit.")
 
 if comfy.options.args_parsing:

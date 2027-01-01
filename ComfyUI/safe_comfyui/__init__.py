@@ -10,7 +10,7 @@ from typing import Any, Literal
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 
 def get_comfyui_version() -> str:
@@ -60,6 +60,17 @@ class SafeModeConfig:
     store_passphrase: str = DEFAULT_SAFE_PASSPHRASE
     tls_dir: str | None = None
     weight_key_file: str | None = None
+    hf_token: str | None = None
+    hf_endpoint: str | None = None
+    ms_token: str | None = None
+    github_token: str | None = None
+    git_token: str | None = None
+    civitai_token: str | None = None
+    primary_repo: str | None = None
+    primary_repo_provider: str = "auto"
+    primary_repo_revision: str | None = None
+    download_concurrency: int = 3
+    download_chunks: int = 6
 
 
 _config_lock = threading.RLock()
@@ -145,6 +156,50 @@ def configure(args: Any = None, **overrides: Any) -> SafeModeConfig:
             if found:
                 cfg.weight_key_file = str(val)
 
+            found, val = _extract_attr(args, "safe_hf_token", "hf_token")
+            if found and str(val).strip():
+                cfg.hf_token = str(val).strip()
+
+            found, val = _extract_attr(args, "safe_hf_endpoint", "hf_endpoint")
+            if found and str(val).strip():
+                cfg.hf_endpoint = str(val).strip().rstrip("/")
+
+            found, val = _extract_attr(args, "safe_ms_token", "ms_token")
+            if found and str(val).strip():
+                cfg.ms_token = str(val).strip()
+
+            found, val = _extract_attr(args, "safe_github_token", "github_token")
+            if found and str(val).strip():
+                cfg.github_token = str(val).strip()
+
+            found, val = _extract_attr(args, "safe_git_token", "git_token")
+            if found and str(val).strip():
+                cfg.git_token = str(val).strip()
+
+            found, val = _extract_attr(args, "safe_civitai_token", "civitai_token")
+            if found and str(val).strip():
+                cfg.civitai_token = str(val).strip()
+
+            found, val = _extract_attr(args, "safe_primary_repo", "primary_repo")
+            if found and str(val).strip():
+                cfg.primary_repo = str(val).strip()
+
+            found, val = _extract_attr(args, "safe_primary_repo_provider", "primary_repo_provider")
+            if found and str(val).strip():
+                cfg.primary_repo_provider = str(val).strip().lower()
+
+            found, val = _extract_attr(args, "safe_primary_repo_revision", "primary_repo_revision")
+            if found and str(val).strip():
+                cfg.primary_repo_revision = str(val).strip()
+
+            found, val = _extract_attr(args, "safe_download_concurrency", "download_concurrency")
+            if found:
+                cfg.download_concurrency = int(val)
+
+            found, val = _extract_attr(args, "safe_download_chunks", "download_chunks")
+            if found:
+                cfg.download_chunks = int(val)
+
         valid_fields = {
             "enabled",
             "io_mode",
@@ -156,6 +211,17 @@ def configure(args: Any = None, **overrides: Any) -> SafeModeConfig:
             "store_passphrase",
             "tls_dir",
             "weight_key_file",
+            "hf_token",
+            "hf_endpoint",
+            "ms_token",
+            "github_token",
+            "git_token",
+            "civitai_token",
+            "primary_repo",
+            "primary_repo_provider",
+            "primary_repo_revision",
+            "download_concurrency",
+            "download_chunks",
         }
         for key, value in overrides.items():
             if key not in valid_fields:
@@ -164,6 +230,35 @@ def configure(args: Any = None, **overrides: Any) -> SafeModeConfig:
 
         if cfg.io_mode not in ("encrypted", "memory"):
             raise ValueError(f"Invalid io_mode '{cfg.io_mode}'; expected 'encrypted' or 'memory'")
+
+        if cfg.download_concurrency < 1:
+            raise ValueError("download_concurrency must be >= 1")
+        if cfg.download_chunks < 1:
+            raise ValueError("download_chunks must be >= 1")
+        if cfg.primary_repo_provider not in ("auto", "huggingface", "modelscope", "github", "git"):
+            raise ValueError(f"Invalid primary_repo_provider: {cfg.primary_repo_provider}")
+
+        # Environment variable fallbacks when not explicitly passed via CLI/overrides
+        if not cfg.hf_token:
+            env_hf = os.environ.get("HF_TOKEN", "").strip()
+            if env_hf:
+                cfg.hf_token = env_hf
+        if not cfg.hf_endpoint:
+            env_ep = os.environ.get("HF_ENDPOINT", "").strip().rstrip("/")
+            if env_ep:
+                cfg.hf_endpoint = env_ep
+        if not cfg.ms_token:
+            env_ms = os.environ.get("MODELSCOPE_API_TOKEN", "").strip()
+            if env_ms:
+                cfg.ms_token = env_ms
+        if not cfg.github_token:
+            env_gh = os.environ.get("GITHUB_TOKEN", "").strip()
+            if env_gh:
+                cfg.github_token = env_gh
+        if not cfg.civitai_token:
+            env_civ = (os.environ.get("CIVITAI_API_KEY") or os.environ.get("CIVITAI_TOKEN") or "").strip()
+            if env_civ:
+                cfg.civitai_token = env_civ
 
         if cfg.weight_key_file:
             key_path = os.path.abspath(cfg.weight_key_file)
@@ -179,9 +274,54 @@ def configure(args: Any = None, **overrides: Any) -> SafeModeConfig:
 
         _config = cfg
         from . import encrypted_store as _es_mod
+        from . import redactor as _redactor_mod
 
         _es_mod.encrypted_store.set_passphrase(cfg.store_passphrase)
+        for _secret in (cfg.hf_token, cfg.ms_token, cfg.github_token, cfg.git_token, cfg.civitai_token):
+            if _secret:
+                _redactor_mod.redactor.register_secret(_secret)
         return replace(_config)
+
+
+def get_repo_token(provider: str) -> str | None:
+    """Return the configured access token for a given model repository provider."""
+    cfg = get_config()
+    key = (provider or "").strip().lower()
+    if key in ("hf", "huggingface"):
+        return cfg.hf_token
+    if key in ("ms", "modelscope"):
+        return cfg.ms_token
+    if key in ("gh", "github"):
+        return cfg.github_token
+    if key == "git":
+        return cfg.git_token
+    if key == "civitai":
+        return cfg.civitai_token
+    return None
+
+
+def get_configured_token_flags() -> dict[str, bool]:
+    """Return boolean flags indicating which providers have CLI/env tokens configured (never exposes secrets)."""
+    cfg = get_config()
+    return {
+        "huggingface": bool(cfg.hf_token),
+        "modelscope": bool(cfg.ms_token),
+        "github": bool(cfg.github_token),
+        "git": bool(cfg.git_token),
+        "civitai": bool(cfg.civitai_token),
+    }
+
+
+def get_primary_repo_info() -> dict[str, Any]:
+    """Return read-only metadata about the configured primary remote repository."""
+    cfg = get_config()
+    return {
+        "configured": bool(cfg.primary_repo),
+        "repo": cfg.primary_repo or "",
+        "provider": cfg.primary_repo_provider,
+        "revision": cfg.primary_repo_revision or "",
+        "hf_endpoint": cfg.hf_endpoint or "",
+    }
 
 
 def reset_config() -> None:
@@ -211,5 +351,8 @@ __all__ = [
     "get_config",
     "is_safe_mode",
     "should_strip_metadata",
+    "get_repo_token",
+    "get_configured_token_flags",
+    "get_primary_repo_info",
     "reset_config",
 ]

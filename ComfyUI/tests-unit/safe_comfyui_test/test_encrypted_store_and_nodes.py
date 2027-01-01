@@ -468,3 +468,53 @@ def test_save_3d_advanced_uses_encrypted_store_in_safe_mode(isolated_comfy_dirs,
         assert CANARY_PROMPT.encode("utf-8") not in disk_bytes
 
     assert encrypted_store.read_bytes(out_path) == glb_payload
+
+
+@pytest.mark.asyncio
+async def test_app_settings_populates_installed_version_for_link_release_search_box(isolated_comfy_dirs):
+    """v0.3.1 regression: missing Comfy.InstalledVersion must be populated so
+    Comfy.LinkRelease.Action defaults to 'search box' instead of 'context menu'."""
+    safe_comfyui.configure(enabled=True, io_mode="encrypted", memory_temp=True)
+    um = user_manager_mod.UserManager()
+
+    app = web.Application()
+    routes = web.RouteTableDef()
+    um.add_routes(routes)
+    app.add_routes(routes)
+
+    async with TestClient(TestServer(app)) as client:
+        # 1. Fresh/empty user dir still returns Comfy.InstalledVersion >= 1.24.1
+        resp = await client.get("/settings")
+        assert resp.status == 200
+        data = await resp.json()
+        installed = data.get("Comfy.InstalledVersion")
+        assert isinstance(installed, str) and installed
+        major_minor_patch = tuple(int(p) for p in installed.split(".")[:3])
+        assert major_minor_patch >= (1, 24, 1)
+
+        # 2. Imported settings without Comfy.InstalledVersion keeps user keys and fills InstalledVersion
+        user_default_dir = isolated_comfy_dirs["user"] / "default"
+        user_default_dir.mkdir(parents=True, exist_ok=True)
+        (user_default_dir / "comfy.settings.json").write_text(
+            json.dumps({"Comfy.TutorialCompleted": True}), encoding="utf-8"
+        )
+        resp2 = await client.get("/settings")
+        assert resp2.status == 200
+        data2 = await resp2.json()
+        assert data2["Comfy.TutorialCompleted"] is True
+        assert data2["Comfy.InstalledVersion"] == installed
+
+        # 3. Explicit user settings (including explicit LinkRelease.Action or InstalledVersion) are preserved
+        resp3 = await client.post(
+            "/settings",
+            json={
+                "Comfy.InstalledVersion": "1.20.0",
+                "Comfy.LinkRelease.Action": "context menu",
+            },
+        )
+        assert resp3.status == 200
+        resp4 = await client.get("/settings")
+        assert resp4.status == 200
+        data4 = await resp4.json()
+        assert data4["Comfy.InstalledVersion"] == "1.20.0"
+        assert data4["Comfy.LinkRelease.Action"] == "context menu"

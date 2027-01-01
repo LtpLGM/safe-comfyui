@@ -1,6 +1,6 @@
 # Safe-ComfyUI 反平台审查加固说明与使用指南
 
-- **加固模块版本**：`safe_comfyui v0.2.0`
+- **加固模块版本**：`safe_comfyui v0.4.0`
 - **基线版本**：ComfyUI `0.50.0`（commit `efec4b05cdedf766eaa4cb76135dc22fc35a6a48`）
 - **内置默认对称密码**：`114514`（明文内建于程序，用于反制自动化巡查与反哈希；产物/日志/权重按不同密钥域派生，开箱即用、跨重启无缝读取）
 - **加密格式版本**：
@@ -33,7 +33,7 @@
 4. 验证版本号：
    ```bash
    python ComfyUI/main.py --safe-version
-   # 输出: Safe-ComfyUI 0.2.0
+   # 输出: Safe-ComfyUI 0.4.0 (ComfyUI 0.50.0)
    ```
 
 ---
@@ -64,6 +64,10 @@
 - `ComfyUI/safe_comfyui/redactor.py`：提示词提取登记、流式日志与异常/接口脱敏器
 - `ComfyUI/safe_comfyui/senc_weights.py`：`SENC v1.0.0` 权重加解密引擎与 CLI（`encrypt` / `decrypt` / `verify` / `rewrap` / `keygen`）
 - `ComfyUI/safe_comfyui/tls_manager.py`：强制 TLS/HTTPS 凭据管理与 HSTS 中间件
+- `ComfyUI/safe_comfyui/repo_providers.py`：多平台（HuggingFace / ModelScope / GitHub / 通用 Git）与 Civitai（`civitai.com` / `civitai.red`）仓库解析、双模式筛选与上传适配器
+- `ComfyUI/safe_comfyui/model_hub.py`：本地模型扫描、主远程仓库三态合并（同步/仅远端/仅本地）与双层并行下载/上传管理器
+- `ComfyUI/safe_comfyui/model_hub_routes.py`：模型仓库 HTTP API 路由
+- `ComfyUI/safe_comfyui/web/model_hub.js` & `model_hub.css`：ComfyUI 侧边栏「模型仓库」前端选项卡扩展
 - `scripts/safe_crypto.py`：一键与目录通配符批量加解密工具（支持权重/产物/工作流/日志）
 - `safe_crypto.bat`：Windows 快捷入口（双击可进入中文交互式一键菜单，也支持直接传命令行参数）
 
@@ -105,7 +109,18 @@ python ComfyUI/main.py --safe-io-mode memory --listen 0.0.0.0 --port 8188
 | `--safe-store-key <密码>` | `114514` | 自定义 `SCFS` 产物与 `SCLG` 日志加密密码 |
 | `--safe-weight-key-file <路径>` | 默认用 `114514` | 自定义 `.senc` 权重解密密码文件 |
 | `--safe-tls-dir <路径>` | `user/__tls` | 自动生成自签名 TLS 证书的目录 |
-| `--safe-version` | — | 打印 `Safe-ComfyUI 0.2.0` 后退出 |
+| `--safe-hf-token <TOKEN>` | 回退 `HF_TOKEN` | HuggingFace Access Token（仅存内存并自动脱敏） |
+| `--safe-hf-endpoint <URL>` | 回退 `HF_ENDPOINT` | 自定义 HuggingFace 镜像/Endpoint（如 `https://hf-mirror.com`） |
+| `--safe-ms-token <TOKEN>` | 回退 `MODELSCOPE_API_TOKEN` | ModelScope Access Token |
+| `--safe-github-token <TOKEN>` | 回退 `GITHUB_TOKEN` | GitHub Personal Access Token |
+| `--safe-git-token <TOKEN>` | — | 通用 Git 平台 Access Token |
+| `--safe-civitai-token <TOKEN>` | 回退 `CIVITAI_API_KEY` | Civitai API Token（支持 `civitai.com` 与 `civitai.red`） |
+| `--safe-primary-repo <仓库>` | — | 主远程仓库地址（前端只读，用于 `scy_models/` 三态同步与一键下载/上传） |
+| `--safe-primary-repo-provider` | `auto` | 主远程仓库平台（`auto`/`huggingface`/`modelscope`/`github`/`git`） |
+| `--safe-primary-repo-revision` | 默认分支 | 主远程仓库分支/Revision |
+| `--safe-download-concurrency <N>` | `3` | 多文件并发下载上限 |
+| `--safe-download-chunks <N>` | `6` | 单文件 Range 分片并行下载路数 |
+| `--safe-version` | — | 打印 `Safe-ComfyUI 0.4.0` 后退出 |
 
 ---
 

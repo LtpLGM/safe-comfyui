@@ -366,6 +366,16 @@ class PromptRedactor:
             else:
                 self._extract_from_extra_locked(v, in_widgets=False)
 
+    def register_secret(self, secret: str | None) -> None:
+        """Register an exact sensitive token/credential string for redaction."""
+        if not isinstance(secret, str):
+            return
+        cleaned = secret.strip()
+        if len(cleaned) < 4:
+            return
+        with self._lock:
+            self._add_pattern_locked(cleaned)
+
     def register_prompt(self, prompt_dict: dict[str, Any] | None, extra_data: dict[str, Any] | None = None) -> None:
         """Extract and register prompt/workflow strings without splitting on spaces."""
         with self._lock:

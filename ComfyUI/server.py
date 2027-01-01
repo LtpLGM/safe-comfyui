@@ -545,6 +545,14 @@ class PromptServer():
                 extensions.extend(list(map(lambda f: "/extensions/" + urllib.parse.quote(
                     name) + "/" + os.path.relpath(f, dir).replace("\\", "/"), files)))
 
+            safe_web_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "safe_comfyui", "web")
+            if os.path.isdir(safe_web_dir):
+                safe_files = glob.glob(os.path.join(glob.escape(safe_web_dir), '**/*.js'), recursive=True)
+                extensions.extend(list(map(
+                    lambda f: "/extensions/safe_comfyui/" + os.path.relpath(f, safe_web_dir).replace("\\", "/"),
+                    safe_files,
+                )))
+
             return web.json_response(extensions)
 
         def get_dir_by_type(dir_type):
@@ -1554,6 +1562,8 @@ class PromptServer():
             )
         self.user_manager.add_routes(self.routes)
         self.model_file_manager.add_routes(self.routes)
+        from safe_comfyui import model_hub_routes
+        model_hub_routes.add_routes(self.routes)
         self.custom_node_manager.add_routes(self.routes, self.app, nodes.LOADED_MODULE_DIRS.items())
         self.subgraph_manager.add_routes(self.routes, nodes.LOADED_MODULE_DIRS.items())
         self.node_replace_manager.add_routes(self.routes)
@@ -1582,6 +1592,10 @@ class PromptServer():
         # Add routes from web extensions.
         for name, dir in nodes.EXTENSION_WEB_DIRS.items():
             self.app.add_routes([web.static('/extensions/' + name, dir)])
+
+        safe_web_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "safe_comfyui", "web")
+        if os.path.isdir(safe_web_dir):
+            self.app.add_routes([web.static('/extensions/safe_comfyui', safe_web_dir)])
 
         installed_templates_version = FrontendManager.get_installed_templates_version()
         use_legacy_templates = True
