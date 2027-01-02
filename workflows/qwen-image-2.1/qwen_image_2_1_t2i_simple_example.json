@@ -1,0 +1,396 @@
+{
+  "id": "8a4f2c91-7b3d-4e5a-9c10-2d6f8b3e1a01",
+  "revision": 0,
+  "last_node_id": 10,
+  "last_link_id": 10,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "pos": [40, 80],
+      "size": [340, 82],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "slot_index": 0,
+          "links": [1]
+        }
+      ],
+      "title": "加载扩散模型 (Qwen-Image 2.1)",
+      "properties": {
+        "Node name for S&R": "UNETLoader",
+        "models": [
+          {
+            "name": "qwen_image_2.1_int8_convrot.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+            "directory": "diffusion_models"
+          }
+        ]
+      },
+      "widgets_values": [
+        "qwen_image_2.1_int8_convrot.safetensors",
+        "default"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "QwenImage21Cache",
+      "pos": [420, 80],
+      "size": [280, 82],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "slot_index": 0,
+          "links": [2]
+        }
+      ],
+      "title": "Qwen Image 2.1 KV 缓存",
+      "properties": {
+        "Node name for S&R": "QwenImage21Cache"
+      },
+      "widgets_values": [
+        "auto",
+        "default"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "CLIPLoader",
+      "pos": [40, 220],
+      "size": [340, 106],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "slot_index": 0,
+          "links": [3]
+        }
+      ],
+      "title": "加载文本编码器 (Qwen3-VL 8B)",
+      "properties": {
+        "Node name for S&R": "CLIPLoader",
+        "models": [
+          {
+            "name": "qwen3vl_8b_int8_convrot.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+            "directory": "text_encoders"
+          }
+        ]
+      },
+      "widgets_values": [
+        "qwen3vl_8b_int8_convrot.safetensors",
+        "qwen_image",
+        "default"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "pos": [40, 380],
+      "size": [340, 58],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "slot_index": 0,
+          "links": [4, 5]
+        }
+      ],
+      "title": "加载 VAE (Qwen-Image 2.1 专用)",
+      "properties": {
+        "Node name for S&R": "VAELoader",
+        "models": [
+          {
+            "name": "qwen_image_2.1_vae_bf16.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors",
+            "directory": "vae"
+          }
+        ]
+      },
+      "widgets_values": [
+        "qwen_image_2.1_vae_bf16.safetensors"
+      ]
+    },
+    {
+      "id": 5,
+      "type": "TextEncodeQwenImage21",
+      "pos": [420, 220],
+      "size": [420, 280],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "shape": 7,
+          "link": 4
+        },
+        {
+          "name": "images.image_1",
+          "type": "IMAGE",
+          "shape": 7,
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "slot_index": 0,
+          "links": [6]
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "slot_index": 1,
+          "links": [7]
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "slot_index": 2,
+          "links": null
+        }
+      ],
+      "title": "提示词编码 (TextEncodeQwenImage21)",
+      "properties": {
+        "Node name for S&R": "TextEncodeQwenImage21"
+      },
+      "widgets_values": [
+        "A cinematic wide-angle photograph of a cozy sunlit Kyoto coffee shop in autumn morning light. A wooden chalkboard sign on the counter clearly displays the handwritten white chalk text \"Qwen Image 2.1\" above a ceramic cup of latte art. Warm golden sunlight streams through the window, illuminating floating dust motes and red maple leaves outside. Shot on 35mm film, shallow depth of field, natural color grading, ultra-detailed texture.",
+        "",
+        1024
+      ]
+    },
+    {
+      "id": 6,
+      "type": "EmptyLatentImage",
+      "pos": [420, 550],
+      "size": [300, 106],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "slot_index": 0,
+          "links": [8]
+        }
+      ],
+      "title": "空潜空间图像 (分辨率)",
+      "properties": {
+        "Node name for S&R": "EmptyLatentImage"
+      },
+      "widgets_values": [
+        1024,
+        1024,
+        1
+      ]
+    },
+    {
+      "id": 7,
+      "type": "KSampler",
+      "pos": [900, 160],
+      "size": [320, 262],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 2
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 6
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 7
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 8
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "slot_index": 0,
+          "links": [9]
+        }
+      ],
+      "title": "K 采样器 (推荐 CFG=1.0)",
+      "properties": {
+        "Node name for S&R": "KSampler"
+      },
+      "widgets_values": [
+        42,
+        "randomize",
+        25,
+        1,
+        "euler",
+        "simple",
+        1
+      ]
+    },
+    {
+      "id": 8,
+      "type": "VAEDecode",
+      "pos": [1270, 160],
+      "size": [210, 46],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 9
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [10]
+        }
+      ],
+      "title": "VAE 解码",
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      }
+    },
+    {
+      "id": 9,
+      "type": "SaveImage",
+      "pos": [1530, 160],
+      "size": [360, 360],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 10
+        }
+      ],
+      "outputs": [],
+      "title": "保存图像",
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "Qwen_Image_2.1"
+      ]
+    },
+    {
+      "id": 10,
+      "type": "MarkdownNote",
+      "pos": [900, 470],
+      "size": [580, 310],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "Qwen-Image 2.1 精简示例说明",
+      "properties": {},
+      "widgets_values": [
+        "## Qwen-Image 2.1 精简文生图示例\n\n### 1. 所需模型（Comfy-Org/Qwen-Image-2.1）\n- `ComfyUI/models/diffusion_models/qwen_image_2.1_int8_convrot.safetensors`\n- `ComfyUI/models/text_encoders/qwen3vl_8b_int8_convrot.safetensors`\n- `ComfyUI/models/vae/qwen_image_2.1_vae_bf16.safetensors`\n\n### 2. 推荐采样参数\n- **CFG**：`1.0`（官方推荐，过高易导致色彩与结构失真）\n- **Steps**：标准版 `25` 步；如切换为 `qwen_image_2.1_turbo_int8_convrot.safetensors` 可降至 `8` 步\n- **Sampler / Scheduler**：`euler` / `simple`\n- **分辨率**：支持 1024×1024 至 2048×2048 原生 2K 输出\n\n### 3. 进阶用法\n- **原生透明背景（RGBA）**：在提示词中明确说明透明背景即可直接输出透明通道 PNG\n- **切换为图像编辑**：将 `LoadImage` 接入 `TextEncodeQwenImage21` 的 `images.image_1` 端口，并把其输出的 `latent` 接入 `KSampler` 替代 `EmptyLatentImage`"
+      ],
+      "color": "#222",
+      "bgcolor": "#000"
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "MODEL"],
+    [2, 2, 0, 7, 0, "MODEL"],
+    [3, 3, 0, 5, 0, "CLIP"],
+    [4, 4, 0, 5, 1, "VAE"],
+    [5, 4, 0, 8, 1, "VAE"],
+    [6, 5, 0, 7, 1, "CONDITIONING"],
+    [7, 5, 1, 7, 2, "CONDITIONING"],
+    [8, 6, 0, 7, 3, "LATENT"],
+    [9, 7, 0, 8, 0, "LATENT"],
+    [10, 8, 0, 9, 0, "IMAGE"]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "1. 模型加载",
+      "bounding": [20, 10, 380, 455],
+      "color": "#3f789e",
+      "font_size": 20,
+      "flags": {}
+    },
+    {
+      "id": 2,
+      "title": "2. 提示词与分辨率",
+      "bounding": [405, 10, 455, 670],
+      "color": "#8A8",
+      "font_size": 20,
+      "flags": {}
+    },
+    {
+      "id": 3,
+      "title": "3. 采样与输出",
+      "bounding": [880, 90, 1030, 450],
+      "color": "#a1309b",
+      "font_size": 20,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.85,
+      "offset": [40, 40]
+    }
+  },
+  "version": 0.4
+}

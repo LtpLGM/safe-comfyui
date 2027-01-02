@@ -30,7 +30,7 @@ cryptography
 gguf>=0.13.0
 protobuf
 
-# Built-in custom nodes dependencies (Easy-Use, VideoHelperSuite, llama-cpp)
+# Built-in custom nodes dependencies (Easy-Use, VideoHelperSuite, llama-cpp, Inspire-Pack)
 diffusers
 accelerate
 clip_interrogator>=0.6.0
@@ -41,6 +41,8 @@ matplotlib
 peft
 imageio-ffmpeg
 diskcache
+cachetools
+webcolors
 # Note: llama-cpp-python depends on CUDA/CPU/OS; install via ComfyUI/custom_nodes/ComfyUI-llama-cpp/requirements.txt (cu128), requirements_cu130.txt (cu130), or requirements_cu131.txt (cu131)
 
 #non essential dependencies:

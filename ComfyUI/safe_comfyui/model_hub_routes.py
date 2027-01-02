@@ -9,6 +9,8 @@ from aiohttp import web
 
 import safe_comfyui
 from safe_comfyui.model_hub import (
+    PrimaryRepoUnavailableError,
+    TransferConflictError,
     get_local_and_primary_models,
     transfer_manager,
 )
@@ -19,6 +21,30 @@ logger = logging.getLogger("safe_comfyui.model_hub_routes")
 
 def _json_error(message: str, status: int = 400) -> web.Response:
     return web.json_response({"error": message}, status=status)
+
+
+def _parse_optional_path_index(body: dict[str, Any], key: str) -> int | None:
+    raw = body.get(key)
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"{key} 必须为非负整数")
+    return raw
+
+
+def _parse_bool_flag(raw: Any, *, field_name: str = "overwrite", default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lower = raw.strip().lower()
+        if lower in ("true", "1", "yes"):
+            return True
+        if lower in ("false", "0", "no"):
+            return False
+        raise ValueError(f"{field_name} 必须为布尔值")
+    raise ValueError(f"{field_name} 必须为布尔值")
 
 
 def add_routes(routes: web.RouteTableDef) -> None:
@@ -72,6 +98,8 @@ def add_routes(routes: web.RouteTableDef) -> None:
     async def post_start_download(request: web.Request) -> web.Response:
         try:
             body: dict[str, Any] = await request.json()
+            if not isinstance(body, dict):
+                return _json_error("请求体必须是 JSON 对象", status=400)
         except Exception:
             return _json_error("请求体必须是有效的 JSON", status=400)
 
@@ -95,6 +123,8 @@ def add_routes(routes: web.RouteTableDef) -> None:
             return _json_error("缺少目标文件名 relative_subpath", status=400)
 
         try:
+            overwrite = _parse_bool_flag(body.get("overwrite", False), field_name="overwrite")
+            path_index = _parse_optional_path_index(body, "path_index")
             task = await transfer_manager.start_download(
                 provider=provider,
                 download_url=download_url,
@@ -102,8 +132,12 @@ def add_routes(routes: web.RouteTableDef) -> None:
                 relative_subpath=relative_subpath,
                 token=token,
                 expected_size=expected_size,
+                overwrite=overwrite,
+                path_index=path_index,
             )
             return web.json_response({"task": task.to_dict()})
+        except (FileExistsError, TransferConflictError) as exc:
+            return _json_error(str(exc), status=409)
         except ValueError as exc:
             return _json_error(str(exc), status=400)
         except Exception as exc:
@@ -114,6 +148,8 @@ def add_routes(routes: web.RouteTableDef) -> None:
     async def post_start_upload(request: web.Request) -> web.Response:
         try:
             body: dict[str, Any] = await request.json()
+            if not isinstance(body, dict):
+                return _json_error("请求体必须是 JSON 对象", status=400)
         except Exception:
             return _json_error("请求体必须是有效的 JSON", status=400)
 
@@ -126,21 +162,82 @@ def add_routes(routes: web.RouteTableDef) -> None:
             return _json_error("缺少 category 或 relative_path", status=400)
 
         try:
+            path_index = _parse_optional_path_index(body, "path_index")
             task = await transfer_manager.start_upload(
                 category=category,
                 relative_path=relative_path,
                 upload_mode=upload_mode,
                 commit_message=commit_message,
+                path_index=path_index,
             )
             return web.json_response({"task": task.to_dict()})
         except FileNotFoundError as exc:
             return _json_error(str(exc), status=404)
+        except TransferConflictError as exc:
+            return _json_error(str(exc), status=409)
         except ValueError as exc:
             return _json_error(str(exc), status=400)
         except RuntimeError as exc:
             return _json_error(str(exc), status=400)
         except Exception as exc:
             logger.exception("Failed to start upload")
+            return _json_error(str(exc), status=500)
+
+    @routes.post("/safe_comfyui/models/move")
+    async def post_move_model(request: web.Request) -> web.Response:
+        try:
+            body: dict[str, Any] = await request.json()
+            if not isinstance(body, dict):
+                return _json_error("请求体必须是 JSON 对象", status=400)
+        except Exception:
+            return _json_error("请求体必须是有效的 JSON", status=400)
+
+        scope = str(body.get("scope") or "").strip().lower()
+        src_category = str(body.get("src_category") or "").strip()
+        relative_path = str(body.get("relative_path") or "")
+        dst_category = str(body.get("dst_category") or "").strip()
+
+        if not scope or not src_category or not relative_path.strip() or not dst_category:
+            return _json_error("缺少必填字段: scope / src_category / relative_path / dst_category", status=400)
+
+        raw_dst_rel = body.get("dst_relative_path")
+        dst_relative_path = str(raw_dst_rel) if raw_dst_rel is not None else None
+        remote_relative_path = str(body.get("remote_relative_path")).strip() if body.get("remote_relative_path") else None
+        dst_remote_relative_path = (
+            str(body.get("dst_remote_relative_path")).strip() if body.get("dst_remote_relative_path") else None
+        )
+        commit_message = str(body.get("commit_message") or "").strip() or None
+
+        try:
+            overwrite = _parse_bool_flag(body.get("overwrite", False), field_name="overwrite")
+            src_path_index = _parse_optional_path_index(body, "src_path_index")
+            dst_path_index = _parse_optional_path_index(body, "dst_path_index")
+            result = await transfer_manager.start_move(
+                scope=scope,
+                src_category=src_category,
+                relative_path=relative_path,
+                dst_category=dst_category,
+                dst_relative_path=dst_relative_path,
+                src_path_index=src_path_index,
+                dst_path_index=dst_path_index,
+                remote_relative_path=remote_relative_path,
+                dst_remote_relative_path=dst_remote_relative_path,
+                overwrite=overwrite,
+                commit_message=commit_message,
+            )
+            if isinstance(result, dict):
+                return web.json_response(result, status=200)
+            return web.json_response({"mode": "async", "task": result.to_dict()}, status=202)
+        except ValueError as exc:
+            return _json_error(str(exc), status=400)
+        except FileNotFoundError as exc:
+            return _json_error(str(exc), status=404)
+        except (FileExistsError, TransferConflictError) as exc:
+            return _json_error(str(exc), status=409)
+        except (PrimaryRepoUnavailableError, RuntimeError) as exc:
+            return _json_error(str(exc), status=502)
+        except Exception as exc:
+            logger.exception("Failed to move model")
             return _json_error(str(exc), status=500)
 
     @routes.get("/safe_comfyui/models/transfers")

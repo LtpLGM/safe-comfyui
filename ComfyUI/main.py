@@ -275,6 +275,18 @@ def execute_prestartup_script():
 
 governance.initialize()
 apply_custom_paths()
+if args.temp_directory:
+    temp_dir = os.path.join(os.path.abspath(args.temp_directory), "temp")
+    logging.info(f"Setting temp directory to: {temp_dir}")
+    folder_paths.set_temp_directory(temp_dir)
+    encrypted_store.register_memory_prefix(temp_dir)
+    encrypted_store.register_protected_dir(temp_dir)
+
+if safe_comfyui.is_safe_mode():
+    from safe_comfyui.vfs_guard import install_vfs_guard
+
+    install_vfs_guard()
+
 init_mime_types()
 
 if args.enable_manager:
@@ -666,10 +678,19 @@ def start_comfyui(asyncio_loop=None):
 
     if args.temp_directory:
         temp_dir = os.path.join(os.path.abspath(args.temp_directory), "temp")
-        logging.info(f"Setting temp directory to: {temp_dir}")
+        if folder_paths.get_temp_directory() != temp_dir:
+            logging.info(f"Setting temp directory to: {temp_dir}")
         folder_paths.set_temp_directory(temp_dir)
         encrypted_store.register_memory_prefix(temp_dir)
         encrypted_store.register_protected_dir(temp_dir)
+
+    if safe_comfyui.is_safe_mode():
+        from safe_comfyui.vfs_guard import install_vfs_guard, refresh_controlled_dirs, vfs_guard
+
+        if not vfs_guard.active:
+            install_vfs_guard()
+        else:
+            refresh_controlled_dirs()
 
     if not args.disable_assets and not dependencies_available():
         missing = ", ".join(missing_dependencies()) or "run with --verbose DEBUG to see the import error"
@@ -782,5 +803,11 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         logging.info("\nStopped server")
     finally:
+        try:
+            from safe_comfyui.vfs_guard import vfs_guard
+
+            vfs_guard.sentinel.stop()
+        except Exception:
+            pass
         app.agent_host.stop()
         prompt_server.asset_manager.shutdown()

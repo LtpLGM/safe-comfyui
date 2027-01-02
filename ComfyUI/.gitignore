@@ -19,6 +19,8 @@ __pycache__/
 !/custom_nodes/ComfyUI-DD-Translation/**
 !/custom_nodes/ComfyUI-qwenmultiangle/
 !/custom_nodes/ComfyUI-qwenmultiangle/**
+!/custom_nodes/ComfyUI-Inspire-Pack/
+!/custom_nodes/ComfyUI-Inspire-Pack/**
 extra_model_paths.yaml
 /.vs
 .vscode/

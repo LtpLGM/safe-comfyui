@@ -6,6 +6,7 @@ import argparse
 import ctypes
 import getpass
 import hashlib
+import io
 import json
 import os
 import secrets
@@ -19,6 +20,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 import safetensors
+import safetensors.torch
 import torch
 
 __format_version__ = "1.0.0"
@@ -275,16 +277,36 @@ def _raw_bytes_to_tensor(raw: bytes, dtype_str: str, shape: list[int]) -> torch.
         _wipe_bytearray(buf)
 
 
-def _load_reference_weights(src_path: os.PathLike | str) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
-    path = os.fspath(src_path)
-    lower = path.lower()
-    if lower.endswith(".safetensors") or lower.endswith(".sft"):
-        with safetensors.safe_open(path, framework="pt", device="cpu") as f:
-            sd = {k: f.get_tensor(k) for k in f.keys()}
-            meta = {str(k): str(v) for k, v in (f.metadata() or {}).items()}
-        return sd, meta
+def _looks_like_safetensors_bytes(raw: bytes) -> bool:
+    if len(raw) < 10:
+        return False
+    header_len = struct.unpack("<Q", raw[:8])[0]
+    if header_len < 2 or 8 + header_len > len(raw):
+        return False
+    try:
+        hdr = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
+        return isinstance(hdr, dict)
+    except Exception:
+        return False
 
-    pl_sd = torch.load(path, map_location="cpu", weights_only=True)
+
+def _extract_safetensors_metadata(raw: bytes) -> dict[str, str]:
+    if len(raw) < 10:
+        return {}
+    header_len = struct.unpack("<Q", raw[:8])[0]
+    if header_len < 2 or 8 + header_len > len(raw):
+        return {}
+    try:
+        hdr = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
+        raw_meta = hdr.get("__metadata__") if isinstance(hdr, dict) else None
+        if isinstance(raw_meta, dict):
+            return {str(k): str(v) for k, v in raw_meta.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _extract_state_dict_from_loaded(pl_sd: Any, path: str) -> dict[str, torch.Tensor]:
     if not isinstance(pl_sd, dict):
         raise ValueError(f"Expected dict state_dict in {path}, got {type(pl_sd).__name__}")
     if "state_dict" in pl_sd and isinstance(pl_sd["state_dict"], dict):
@@ -294,7 +316,31 @@ def _load_reference_weights(src_path: os.PathLike | str) -> tuple[dict[str, torc
         sd = only_val if isinstance(only_val, dict) else pl_sd
     else:
         sd = pl_sd
-    return {str(k): v for k, v in sd.items() if isinstance(v, torch.Tensor)}, {}
+    return {str(k): v for k, v in sd.items() if isinstance(v, torch.Tensor)}
+
+
+def _load_reference_weights(src_path: os.PathLike | str) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    path = os.fspath(src_path)
+    lower = path.lower()
+    from safe_comfyui import encrypted_store as _es_mod
+
+    if _es_mod.is_scfs_file(path) or _es_mod.encrypted_store.is_in_memory(path):
+        raw = _es_mod.encrypted_store.read_bytes(path)
+        if lower.endswith((".safetensors", ".sft")) or _looks_like_safetensors_bytes(raw):
+            sd = safetensors.torch.load(raw)
+            meta = _extract_safetensors_metadata(raw)
+            return sd, meta
+        pl_sd = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+        return _extract_state_dict_from_loaded(pl_sd, path), {}
+
+    if lower.endswith(".safetensors") or lower.endswith(".sft"):
+        with safetensors.safe_open(path, framework="pt", device="cpu") as f:
+            sd = {k: f.get_tensor(k) for k in f.keys()}
+            meta = {str(k): str(v) for k, v in (f.metadata() or {}).items()}
+        return sd, meta
+
+    pl_sd = torch.load(path, map_location="cpu", weights_only=True)
+    return _extract_state_dict_from_loaded(pl_sd, path), {}
 
 
 def encrypt_state_dict(

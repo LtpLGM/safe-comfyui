@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 from dataclasses import asdict, dataclass, field
 import logging
 import os
@@ -20,7 +21,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import parse_qs, quote, urlparse
 
 import aiohttp
@@ -72,24 +73,33 @@ _CATEGORY_ALIASES: dict[str, str] = {
     "diffusion_model": "diffusion_models",
     "diffusion_models": "diffusion_models",
     "clip_vision": "clip_vision",
+    "clip_visions": "clip_vision",
     "style_model": "style_models",
     "style_models": "style_models",
     "embedding": "embeddings",
     "embeddings": "embeddings",
     "textualinversion": "embeddings",
     "textual_inversion": "embeddings",
+    "textual_inversions": "embeddings",
+    "upscale": "upscale_models",
     "upscaler": "upscale_models",
     "upscalers": "upscale_models",
     "upscale_model": "upscale_models",
     "upscale_models": "upscale_models",
+    "latent_upscale_model": "latent_upscale_models",
     "latent_upscale_models": "latent_upscale_models",
     "hypernetwork": "hypernetworks",
     "hypernetworks": "hypernetworks",
     "gligen": "gligen",
+    "gligens": "gligen",
     "photomaker": "photomaker",
+    "photomakers": "photomaker",
+    "model_patch": "model_patches",
     "model_patches": "model_patches",
+    "audio_encoder": "audio_encoders",
     "audio_encoders": "audio_encoders",
     "diffusers": "diffusers",
+    "llm": "LLM",
 }
 
 _CIVITAI_TYPE_TO_CATEGORY: dict[str, str] = {
@@ -150,6 +160,7 @@ class RepoTarget:
     civitai_model_id: str | None = None
     civitai_version_id: str | None = None
     civitai_query: dict[str, str] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -315,7 +326,7 @@ def parse_repo_input(
                 repo = repo[:-4]
             rev = revision
             if not rev and len(path_parts) >= idx + 4 and path_parts[idx + 2] in ("tree", "branch"):
-                rev = path_parts[idx + 3]
+                rev = "/".join(path_parts[idx + 3:])
             return RepoTarget(
                 provider="modelscope",
                 repo_id=f"{owner}/{repo}",
@@ -333,7 +344,7 @@ def parse_repo_input(
                 repo = repo[:-4]
             rev = revision
             if not rev and len(path_parts) >= 4 and path_parts[2] in ("tree", "blob"):
-                rev = path_parts[3]
+                rev = "/".join(path_parts[3:])
             return RepoTarget(
                 provider="github",
                 repo_id=f"{owner}/{repo}",
@@ -357,16 +368,25 @@ def parse_repo_input(
             owner, repo = path_parts[idx], path_parts[idx + 1]
             rev = revision
             if not rev and len(path_parts) >= idx + 4 and path_parts[idx + 2] in ("tree", "resolve", "blob"):
-                rev = path_parts[idx + 3]
+                rev = "/".join(path_parts[idx + 3:])
             ep = f"{parsed_url.scheme}://{parsed_url.netloc}".rstrip("/")
+            target_warnings: list[str] = []
             if endpoint and endpoint.strip():
                 ep = endpoint.strip().rstrip("/")
+            elif base_host in ("huggingface.co", "www.huggingface.co"):
+                global_hf_ep = (safe_comfyui.get_config().hf_endpoint or "").strip().rstrip("/")
+                if global_hf_ep and global_hf_ep != DEFAULT_HF_ENDPOINT:
+                    target_warnings.append(
+                        f"已将官方 HuggingFace 地址 ({ep}) 自动重写为配置的镜像 Endpoint: {global_hf_ep}"
+                    )
+                    ep = global_hf_ep
             return RepoTarget(
                 provider="huggingface",
                 repo_id=f"{owner}/{repo}",
                 revision=rev or "main",
                 endpoint=ep,
                 raw_input=text,
+                warnings=target_warnings,
             )
 
         # 5. Generic Git URL (GitLab / Gitea / custom Git / .git URL)
@@ -541,6 +561,9 @@ def _filter_entries_by_mode(
     if norm_mode not in ("extensions", "scy_models"):
         raise ValueError(f"不支持的读取模式: {mode}")
 
+    ext_candidates: list[tuple[str, str, int | None, bool, str | None, dict[str, Any]]] = []
+    ext_name_counts: dict[str, int] = {}
+
     for entry in raw_entries:
         rel_path = str(entry.get("path") or "").replace("\\", "/").lstrip("/")
         if not rel_path or rel_path.endswith("/"):
@@ -555,23 +578,9 @@ def _filter_entries_by_mode(
         if norm_mode == "extensions":
             if ext not in COMMON_WEIGHT_EXTENSIONS:
                 continue
-            recommended = guess_category_from_path(rel_path)
-            files.append(
-                RepoFile(
-                    path=rel_path,
-                    name=name,
-                    size=size,
-                    ext=ext,
-                    is_encrypted=(ext == ".senc"),
-                    download_url=url_builder(rel_path, entry),
-                    provider=provider,
-                    category=None,
-                    recommended_category=recommended,
-                    relative_subpath=name,
-                    lfs=is_lfs,
-                    sha=sha,
-                )
-            )
+            key = name.lower()
+            ext_name_counts[key] = ext_name_counts.get(key, 0) + 1
+            ext_candidates.append((rel_path, name, size, is_lfs, sha, entry))
         else:
             extracted = _extract_scy_category_and_subpath(rel_path)
             if extracted is None:
@@ -591,6 +600,28 @@ def _filter_entries_by_mode(
                     provider=provider,
                     category=category,
                     recommended_category=category,
+                    relative_subpath=subpath,
+                    lfs=is_lfs,
+                    sha=sha,
+                )
+            )
+
+    if norm_mode == "extensions":
+        for rel_path, name, size, is_lfs, sha, entry in ext_candidates:
+            ext = os.path.splitext(name)[1].lower()
+            recommended = guess_category_from_path(rel_path)
+            subpath = rel_path if ext_name_counts.get(name.lower(), 0) > 1 else name
+            files.append(
+                RepoFile(
+                    path=rel_path,
+                    name=name,
+                    size=size,
+                    ext=ext,
+                    is_encrypted=(ext == ".senc"),
+                    download_url=url_builder(rel_path, entry),
+                    provider=provider,
+                    category=None,
+                    recommended_category=recommended,
                     relative_subpath=subpath,
                     lfs=is_lfs,
                     sha=sha,
@@ -678,6 +709,8 @@ async def _inspect_huggingface(
         return f"{ep}/{target.repo_id}/resolve/{quote(rev, safe='')}/{encoded}"
 
     files, categories, warnings = _filter_entries_by_mode(raw_entries, mode, "huggingface", _hf_url)
+    if target.warnings:
+        warnings = [*target.warnings, *warnings]
     return RepoInspectResult(
         provider="huggingface",
         repo_id=target.repo_id,
@@ -818,20 +851,99 @@ async def _inspect_github(
     )
 
 
-def _git_auth_args(token: str | None) -> list[str]:
+def _register_git_token_secrets(token: str | None) -> None:
     if not token:
-        return []
-    basic = base64.b64encode(f"oauth2:{token}".encode("utf-8")).decode("ascii")
-    return ["-c", f"http.extraHeader=Authorization: Basic {basic}"]
+        return
+    try:
+        from safe_comfyui.redactor import redactor
+
+        redactor.register_secret(token)
+        basic = base64.b64encode(f"oauth2:{token}".encode("utf-8")).decode("ascii")
+        redactor.register_secret(basic)
+    except Exception:
+        pass
 
 
-def _run_git_sync(args: list[str], cwd: str | None = None, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+def _redact_git_text(text: str) -> str:
+    try:
+        from safe_comfyui.redactor import redactor
+
+        return redactor.redact_text(text)
+    except Exception:
+        return text
+
+
+@contextlib.contextmanager
+def _git_askpass_env(
+    token: str | None,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> Iterator[dict[str, str]]:
+    """Create a temporary GIT_ASKPASS script without writing the token literal to disk."""
+    env_overrides: dict[str, str] = {
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never",
+    }
+    if extra_env:
+        env_overrides.update(extra_env)
+
+    script_path: str | None = None
+    try:
+        if token:
+            _register_git_token_secrets(token)
+            if os.name == "nt":
+                fd, script_path = tempfile.mkstemp(prefix="scy_askpass_", suffix=".bat")
+                script_body = (
+                    "@echo off\r\n"
+                    "setlocal enabledelayedexpansion\r\n"
+                    'set "_p=%~1"\r\n'
+                    'if not "!_p:Username=!"=="!_p!" (\r\n'
+                    "  echo(oauth2\r\n"
+                    ") else (\r\n"
+                    "  echo(!_SCY_GIT_TOKEN!\r\n"
+                    ")\r\n"
+                )
+            else:
+                fd, script_path = tempfile.mkstemp(prefix="scy_askpass_", suffix=".sh")
+                script_body = (
+                    "#!/bin/sh\n"
+                    'case "$1" in\n'
+                    '  *[Uu]sername*) printf \'%s\\n\' "oauth2" ;;\n'
+                    '  *) printf \'%s\\n\' "$_SCY_GIT_TOKEN" ;;\n'
+                    "esac\n"
+                )
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(script_body)
+            if os.name != "nt":
+                os.chmod(script_path, 0o700)
+            env_overrides["GIT_ASKPASS"] = script_path
+            env_overrides["SSH_ASKPASS"] = script_path
+            env_overrides["_SCY_GIT_TOKEN"] = token
+        yield env_overrides
+    finally:
+        if script_path:
+            try:
+                if os.path.exists(script_path):
+                    os.remove(script_path)
+            except OSError:
+                pass
+
+
+def _run_git_sync(
+    args: list[str],
+    cwd: str | None = None,
+    timeout: int = 120,
+    env_overrides: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     if not shutil.which("git"):
         raise RuntimeError("宿主机未安装 git，无法读取或上传通用 Git 仓库。")
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
-    return subprocess.run(
-        ["git", *args],
+    env["GCM_INTERACTIVE"] = "never"
+    if env_overrides:
+        env.update(env_overrides)
+    proc = subprocess.run(
+        ["git", "-c", "credential.helper=", *args],
         cwd=cwd,
         env=env,
         capture_output=True,
@@ -839,6 +951,14 @@ def _run_git_sync(args: list[str], cwd: str | None = None, timeout: int = 120) -
         timeout=timeout,
         check=False,
     )
+    if proc.returncode != 0:
+        proc = subprocess.CompletedProcess(
+            args=proc.args,
+            returncode=proc.returncode,
+            stdout=_redact_git_text(proc.stdout or ""),
+            stderr=_redact_git_text(proc.stderr or ""),
+        )
+    return proc
 
 
 async def _inspect_generic_git(
@@ -848,40 +968,40 @@ async def _inspect_generic_git(
 ) -> RepoInspectResult:
     def _do_inspect() -> tuple[str, list[dict[str, Any]]]:
         with tempfile.TemporaryDirectory(prefix="scy_git_inspect_") as tmpdir:
-            auth = _git_auth_args(token)
-            clone_args = [*auth, "clone", "--filter=blob:none", "--no-checkout", "--depth=1"]
-            if target.revision:
-                clone_args.extend(["--branch", target.revision])
-            clone_args.extend([target.repo_id, tmpdir])
-            res = _run_git_sync(clone_args, timeout=120)
-            if res.returncode != 0:
-                raise RuntimeError(f"Git 读取仓库失败: {(res.stderr or res.stdout).strip()[:300]}")
+            with _git_askpass_env(token) as git_env:
+                clone_args = ["clone", "--filter=blob:none", "--no-checkout", "--depth=1"]
+                if target.revision:
+                    clone_args.extend(["--branch", target.revision])
+                clone_args.extend([target.repo_id, tmpdir])
+                res = _run_git_sync(clone_args, timeout=120, env_overrides=git_env)
+                if res.returncode != 0:
+                    raise RuntimeError(_redact_git_text(f"Git 读取仓库失败: {(res.stderr or res.stdout).strip()[:300]}"))
 
-            rev_res = _run_git_sync(["rev-parse", "--abbrev-ref", "HEAD"], cwd=tmpdir, timeout=30)
-            actual_rev = (rev_res.stdout.strip() if rev_res.returncode == 0 else "") or (target.revision or "HEAD")
+                rev_res = _run_git_sync(["rev-parse", "--abbrev-ref", "HEAD"], cwd=tmpdir, timeout=30, env_overrides=git_env)
+                actual_rev = (rev_res.stdout.strip() if rev_res.returncode == 0 else "") or (target.revision or "HEAD")
 
-            tree_res = _run_git_sync(["ls-tree", "-r", "-l", "HEAD"], cwd=tmpdir, timeout=60)
-            if tree_res.returncode != 0:
-                raise RuntimeError(f"Git 读取文件树失败: {tree_res.stderr.strip()[:200]}")
+                tree_res = _run_git_sync(["ls-tree", "-r", "-l", "HEAD"], cwd=tmpdir, timeout=60, env_overrides=git_env)
+                if tree_res.returncode != 0:
+                    raise RuntimeError(_redact_git_text(f"Git 读取文件树失败: {tree_res.stderr.strip()[:200]}"))
 
-            entries: list[dict[str, Any]] = []
-            for line in tree_res.stdout.splitlines():
-                # Format: "<mode> <type> <object> <size>\t<path>"
-                if "\t" not in line:
-                    continue
-                meta_part, rel_path = line.split("\t", 1)
-                cols = meta_part.split()
-                if len(cols) < 4 or cols[1] != "blob":
-                    continue
-                size_str = cols[3]
-                size = int(size_str) if size_str.isdigit() else None
-                entries.append({
-                    "path": rel_path.strip(),
-                    "size": size,
-                    "lfs": False,
-                    "sha": cols[2],
-                })
-            return actual_rev, entries
+                entries: list[dict[str, Any]] = []
+                for line in tree_res.stdout.splitlines():
+                    # Format: "<mode> <type> <object> <size>\t<path>"
+                    if "\t" not in line:
+                        continue
+                    meta_part, rel_path = line.split("\t", 1)
+                    cols = meta_part.split()
+                    if len(cols) < 4 or cols[1] != "blob":
+                        continue
+                    size_str = cols[3]
+                    size = int(size_str) if size_str.isdigit() else None
+                    entries.append({
+                        "path": rel_path.strip(),
+                        "size": size,
+                        "lfs": False,
+                        "sha": cols[2],
+                    })
+                return actual_rev, entries
 
     rev, raw_entries = await asyncio.to_thread(_do_inspect)
 
@@ -1081,26 +1201,26 @@ async def extract_single_file_from_git(
     """Download a single file from a generic Git repository into dest_path using sparse checkout."""
     def _do_extract() -> int:
         with tempfile.TemporaryDirectory(prefix="scy_git_dl_") as tmpdir:
-            auth = _git_auth_args(token)
-            clone_args = [*auth, "clone", "--filter=blob:none", "--no-checkout", "--depth=1"]
-            if revision and revision != "HEAD":
-                clone_args.extend(["--branch", revision])
-            clone_args.extend([repo_url, tmpdir])
-            res = _run_git_sync(clone_args, timeout=180)
-            if res.returncode != 0:
-                raise RuntimeError(f"Git 拉取仓库失败: {(res.stderr or res.stdout).strip()[:300]}")
+            with _git_askpass_env(token) as git_env:
+                clone_args = ["clone", "--filter=blob:none", "--no-checkout", "--depth=1"]
+                if revision and revision != "HEAD":
+                    clone_args.extend(["--branch", revision])
+                clone_args.extend([repo_url, tmpdir])
+                res = _run_git_sync(clone_args, timeout=180, env_overrides=git_env)
+                if res.returncode != 0:
+                    raise RuntimeError(_redact_git_text(f"Git 拉取仓库失败: {(res.stderr or res.stdout).strip()[:300]}"))
 
-            co_res = _run_git_sync([*auth, "checkout", "HEAD", "--", remote_path], cwd=tmpdir, timeout=600)
-            if co_res.returncode != 0:
-                raise RuntimeError(f"Git 检出文件失败: {(co_res.stderr or co_res.stdout).strip()[:300]}")
+                co_res = _run_git_sync(["checkout", "HEAD", "--", remote_path], cwd=tmpdir, timeout=600, env_overrides=git_env)
+                if co_res.returncode != 0:
+                    raise RuntimeError(_redact_git_text(f"Git 检出文件失败: {(co_res.stderr or co_res.stdout).strip()[:300]}"))
 
-            src = os.path.join(tmpdir, *remote_path.split("/"))
-            if not os.path.isfile(src):
-                raise FileNotFoundError(f"Git 仓库中未找到文件: {remote_path}")
+                src = os.path.join(tmpdir, *remote_path.split("/"))
+                if not os.path.isfile(src):
+                    raise FileNotFoundError(f"Git 仓库中未找到文件: {remote_path}")
 
-            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            shutil.copyfile(src, dest_path)
-            return os.path.getsize(dest_path)
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                shutil.copyfile(src, dest_path)
+                return os.path.getsize(dest_path)
 
     return await asyncio.to_thread(_do_extract)
 
@@ -1179,49 +1299,235 @@ async def _upload_via_git_lfs(
 ) -> dict[str, Any]:
     def _do_push() -> dict[str, Any]:
         clone_url = build_git_clone_url(target)
-        auth = _git_auth_args(token)
         with tempfile.TemporaryDirectory(prefix="scy_git_push_") as tmpdir:
-            clone_args = [*auth, "clone", "--filter=blob:none", "--no-checkout", "--depth=1"]
-            if target.revision:
-                clone_args.extend(["--branch", target.revision])
-            clone_args.extend([clone_url, tmpdir])
-            res = _run_git_sync(clone_args, timeout=180)
-            if res.returncode != 0:
-                raise RuntimeError(f"Git 克隆目标仓库失败: {(res.stderr or res.stdout).strip()[:300]}")
+            with _git_askpass_env(token) as git_env:
+                clone_args = ["clone", "--filter=blob:none", "--no-checkout", "--depth=1"]
+                if target.revision:
+                    clone_args.extend(["--branch", target.revision])
+                clone_args.extend([clone_url, tmpdir])
+                res = _run_git_sync(clone_args, timeout=180, env_overrides=git_env)
+                if res.returncode != 0:
+                    raise RuntimeError(_redact_git_text(f"Git 克隆目标仓库失败: {(res.stderr or res.stdout).strip()[:300]}"))
 
-            _run_git_sync(["config", "user.name", "Safe-ComfyUI"], cwd=tmpdir, timeout=30)
-            _run_git_sync(["config", "user.email", "safe-comfyui@localhost"], cwd=tmpdir, timeout=30)
+                _run_git_sync(["config", "user.name", "Safe-ComfyUI"], cwd=tmpdir, timeout=30, env_overrides=git_env)
+                _run_git_sync(["config", "user.email", "safe-comfyui@localhost"], cwd=tmpdir, timeout=30, env_overrides=git_env)
 
-            ext = os.path.splitext(remote_path)[1].lower()
-            if shutil.which("git-lfs") and ext:
-                _run_git_sync(["lfs", "install", "--local"], cwd=tmpdir, timeout=30)
-                _run_git_sync(["lfs", "track", f"*{ext}"], cwd=tmpdir, timeout=30)
-                if os.path.isfile(os.path.join(tmpdir, ".gitattributes")):
-                    _run_git_sync(["add", ".gitattributes"], cwd=tmpdir, timeout=30)
+                ext = os.path.splitext(remote_path)[1].lower()
+                if shutil.which("git-lfs") and ext:
+                    _run_git_sync(["lfs", "install", "--local"], cwd=tmpdir, timeout=30, env_overrides=git_env)
+                    _run_git_sync(["lfs", "track", f"*{ext}"], cwd=tmpdir, timeout=30, env_overrides=git_env)
+                    if os.path.isfile(os.path.join(tmpdir, ".gitattributes")):
+                        _run_git_sync(["add", ".gitattributes"], cwd=tmpdir, timeout=30, env_overrides=git_env)
 
-            dest = os.path.join(tmpdir, *remote_path.split("/"))
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            shutil.copyfile(local_file_path, dest)
+                dest = os.path.join(tmpdir, *remote_path.split("/"))
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copyfile(local_file_path, dest)
 
-            add_res = _run_git_sync(["add", remote_path], cwd=tmpdir, timeout=180)
-            if add_res.returncode != 0:
-                raise RuntimeError(f"Git add 失败: {add_res.stderr.strip()[:200]}")
+                add_res = _run_git_sync(["add", remote_path], cwd=tmpdir, timeout=180, env_overrides=git_env)
+                if add_res.returncode != 0:
+                    raise RuntimeError(_redact_git_text(f"Git add 失败: {add_res.stderr.strip()[:200]}"))
 
-            commit_res = _run_git_sync(["commit", "-m", commit_message], cwd=tmpdir, timeout=180)
-            if commit_res.returncode != 0:
-                err = (commit_res.stderr or commit_res.stdout).strip()
-                if "nothing to commit" not in err.lower():
-                    raise RuntimeError(f"Git commit 失败: {err[:200]}")
+                commit_res = _run_git_sync(["commit", "-m", commit_message], cwd=tmpdir, timeout=180, env_overrides=git_env)
+                if commit_res.returncode != 0:
+                    err = (commit_res.stderr or commit_res.stdout).strip()
+                    if "nothing to commit" not in err.lower():
+                        raise RuntimeError(_redact_git_text(f"Git commit 失败: {err[:200]}"))
 
-            push_res = _run_git_sync([*auth, "push", "origin", "HEAD"], cwd=tmpdir, timeout=1800)
-            if push_res.returncode != 0:
-                raise RuntimeError(f"Git push 失败: {(push_res.stderr or push_res.stdout).strip()[:300]}")
+                push_res = _run_git_sync(["push", "origin", "HEAD"], cwd=tmpdir, timeout=1800, env_overrides=git_env)
+                if push_res.returncode != 0:
+                    raise RuntimeError(_redact_git_text(f"Git push 失败: {(push_res.stderr or push_res.stdout).strip()[:300]}"))
 
-            return {
-                "provider": target.provider,
-                "repo_id": target.repo_id,
-                "remote_path": remote_path,
-                "commit_url": "",
-            }
+                return {
+                    "provider": target.provider,
+                    "repo_id": target.repo_id,
+                    "remote_path": remote_path,
+                    "commit_url": "",
+                }
 
     return await asyncio.to_thread(_do_push)
+
+
+def _clean_repo_subpath(raw_subpath: str) -> str:
+    cleaned = (raw_subpath or "").replace("\\", "/").strip("/")
+    if not cleaned:
+        raise ValueError("远端模型相对路径不能为空")
+    parts = cleaned.split("/")
+    for part in parts:
+        if not part or part in (".", "..") or "\x00" in part:
+            raise ValueError(f"非法的远端路径片段: {part}")
+    return "/".join(parts)
+
+
+async def move_file_in_repo(
+    *,
+    repo_input: str,
+    provider: str = "auto",
+    revision: str | None = None,
+    endpoint: str | None = None,
+    token: str | None = None,
+    src_category: str,
+    src_relative_subpath: str,
+    dst_category: str,
+    dst_relative_subpath: str,
+    overwrite: bool = False,
+    commit_message: str | None = None,
+) -> dict[str, Any]:
+    """Move or rename a model file inside scy_models/ in the target remote repository."""
+    target = parse_repo_input(repo_input, provider=provider, revision=revision, endpoint=endpoint)
+    if target.provider == "civitai":
+        raise ValueError("Civitai 不支持作为主远程仓库执行目录迁移。")
+
+    eff_token = resolve_effective_token(target.provider, token)
+    if not eff_token:
+        raise RuntimeError(f"迁移 {target.provider} 仓库模型需要配置对应平台的 Access Token 启动参数。")
+
+    clean_src_sub = _clean_repo_subpath(src_relative_subpath)
+    clean_dst_sub = _clean_repo_subpath(dst_relative_subpath)
+    norm_src_cat = normalize_category(src_category)
+    norm_dst_cat = normalize_category(dst_category)
+
+    src_remote = f"scy_models/{norm_src_cat}/{clean_src_sub}"
+    dst_remote = f"scy_models/{norm_dst_cat}/{clean_dst_sub}"
+    if src_remote == dst_remote:
+        raise ValueError("远端源路径与目标路径完全相同，无需移动。")
+
+    inspect_res = await inspect_repository(
+        repo_input,
+        provider=provider,
+        mode="scy_models",
+        revision=revision,
+        endpoint=endpoint,
+        token=eff_token,
+    )
+    src_entry = next((f for f in inspect_res.files if f.path == src_remote), None)
+    if src_entry is None:
+        raise FileNotFoundError(f"主远程仓库未找到源文件: {src_remote}")
+
+    dst_entry = next((f for f in inspect_res.files if f.path == dst_remote), None)
+    if dst_entry is not None and not overwrite:
+        raise FileExistsError(f"主远程仓库目标路径已存在: {dst_remote}")
+
+    msg = commit_message or f"Move {src_remote} to {dst_remote} via Safe-ComfyUI"
+    if target.provider == "huggingface":
+        return await _move_huggingface(target, eff_token, src_remote, dst_remote, overwrite, msg)
+
+    return await _move_via_git_lfs(target, eff_token, src_remote, dst_remote, overwrite, msg)
+
+
+async def _move_huggingface(
+    target: RepoTarget,
+    token: str,
+    src_remote: str,
+    dst_remote: str,
+    overwrite: bool,
+    commit_message: str,
+) -> dict[str, Any]:
+    def _do_move() -> dict[str, Any]:
+        from huggingface_hub import CommitOperationCopy, CommitOperationDelete, HfApi
+
+        ep = (target.endpoint or _resolve_hf_endpoint()).rstrip("/")
+        api = HfApi(endpoint=ep, token=token)
+        operations = [
+            CommitOperationCopy(src_path_in_repo=src_remote, path_in_repo=dst_remote),
+            CommitOperationDelete(path_in_repo=src_remote),
+        ]
+        try:
+            info = api.create_commit(
+                repo_id=target.repo_id,
+                repo_type="model",
+                revision=target.revision or "main",
+                operations=operations,
+                commit_message=commit_message,
+            )
+        except Exception as exc:
+            err_text = _redact_git_text(str(exc))
+            raise RuntimeError(
+                f"HuggingFace 远端目录迁移失败（端点 {ep} 可能不支持 CommitOperationCopy 或权限不足）: {err_text}"
+            ) from exc
+
+        return {
+            "provider": "huggingface",
+            "repo_id": target.repo_id,
+            "src_remote_path": src_remote,
+            "dst_remote_path": dst_remote,
+            "commit_url": str(getattr(info, "commit_url", "") or ""),
+        }
+
+    return await asyncio.to_thread(_do_move)
+
+
+async def _move_via_git_lfs(
+    target: RepoTarget,
+    token: str,
+    src_remote: str,
+    dst_remote: str,
+    overwrite: bool,
+    commit_message: str,
+) -> dict[str, Any]:
+    def _do_move() -> dict[str, Any]:
+        clone_url = build_git_clone_url(target)
+        with tempfile.TemporaryDirectory(prefix="scy_git_move_") as tmpdir:
+            with _git_askpass_env(token, extra_env={"GIT_LFS_SKIP_SMUDGE": "1"}) as git_env:
+                clone_args = ["clone", "--filter=blob:none", "--no-checkout", "--depth=1"]
+                if target.revision:
+                    clone_args.extend(["--branch", target.revision])
+                clone_args.extend([clone_url, tmpdir])
+                res = _run_git_sync(clone_args, timeout=300, env_overrides=git_env)
+                if res.returncode != 0:
+                    raise RuntimeError(_redact_git_text(f"Git 克隆目标仓库失败: {(res.stderr or res.stdout).strip()[:300]}"))
+
+                rt_res = _run_git_sync(["read-tree", "HEAD"], cwd=tmpdir, timeout=60, env_overrides=git_env)
+                if rt_res.returncode != 0:
+                    raise RuntimeError(_redact_git_text(f"Git 读取索引树失败: {(rt_res.stderr or rt_res.stdout).strip()[:200]}"))
+
+                src_tree_res = _run_git_sync(["ls-tree", "HEAD", "--", src_remote], cwd=tmpdir, timeout=30, env_overrides=git_env)
+                if src_tree_res.returncode != 0 or not src_tree_res.stdout.strip():
+                    raise FileNotFoundError(f"Git 仓库未找到源文件: {src_remote}")
+
+                dst_tree_res = _run_git_sync(["ls-tree", "HEAD", "--", dst_remote], cwd=tmpdir, timeout=30, env_overrides=git_env)
+                dst_exists = dst_tree_res.returncode == 0 and bool(dst_tree_res.stdout.strip())
+                if dst_exists and not overwrite:
+                    raise FileExistsError(f"Git 仓库目标路径已存在: {dst_remote}")
+
+                co_res = _run_git_sync(["checkout", "HEAD", "--", src_remote], cwd=tmpdir, timeout=180, env_overrides=git_env)
+                if co_res.returncode != 0:
+                    raise RuntimeError(_redact_git_text(f"Git 检出源文件失败: {(co_res.stderr or co_res.stdout).strip()[:200]}"))
+
+                src_abs = os.path.join(tmpdir, *src_remote.split("/"))
+                if not os.path.isfile(src_abs):
+                    raise FileNotFoundError(f"Git 工作区未检出源文件: {src_remote}")
+
+                if dst_exists and overwrite:
+                    rm_res = _run_git_sync(["rm", "--cached", "-f", "--", dst_remote], cwd=tmpdir, timeout=60, env_overrides=git_env)
+                    if rm_res.returncode != 0:
+                        raise RuntimeError(_redact_git_text(f"Git 清理覆盖目标失败: {(rm_res.stderr or rm_res.stdout).strip()[:200]}"))
+
+                dst_abs = os.path.join(tmpdir, *dst_remote.split("/"))
+                os.makedirs(os.path.dirname(dst_abs), exist_ok=True)
+
+                mv_res = _run_git_sync(["mv", src_remote, dst_remote], cwd=tmpdir, timeout=120, env_overrides=git_env)
+                if mv_res.returncode != 0:
+                    raise RuntimeError(_redact_git_text(f"Git mv 失败: {(mv_res.stderr or mv_res.stdout).strip()[:200]}"))
+
+                _run_git_sync(["config", "user.name", "Safe-ComfyUI"], cwd=tmpdir, timeout=30, env_overrides=git_env)
+                _run_git_sync(["config", "user.email", "safe-comfyui@localhost"], cwd=tmpdir, timeout=30, env_overrides=git_env)
+
+                commit_res = _run_git_sync(["commit", "-m", commit_message], cwd=tmpdir, timeout=180, env_overrides=git_env)
+                if commit_res.returncode != 0:
+                    err = (commit_res.stderr or commit_res.stdout).strip()
+                    if "nothing to commit" not in err.lower():
+                        raise RuntimeError(_redact_git_text(f"Git commit 失败: {err[:200]}"))
+
+                push_res = _run_git_sync(["push", "origin", "HEAD"], cwd=tmpdir, timeout=300, env_overrides=git_env)
+                if push_res.returncode != 0:
+                    raise RuntimeError(_redact_git_text(f"Git push 失败: {(push_res.stderr or push_res.stdout).strip()[:300]}"))
+
+                return {
+                    "provider": target.provider,
+                    "repo_id": target.repo_id,
+                    "src_remote_path": src_remote,
+                    "dst_remote_path": dst_remote,
+                    "commit_url": "",
+                }
+
+    return await asyncio.to_thread(_do_move)

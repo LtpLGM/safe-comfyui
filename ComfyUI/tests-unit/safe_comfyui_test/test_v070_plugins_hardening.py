@@ -45,7 +45,7 @@ def _make_minimal_gguf(block_count: int = 12) -> bytes:
 
 
 def test_version_is_070():
-    assert safe_comfyui.__version__ == "0.7.0"
+    assert safe_comfyui.__version__ == "1.1.0"
 
 
 def test_vhs_safe_helpers_scfs_metadata_and_path_guard(tmp_path):

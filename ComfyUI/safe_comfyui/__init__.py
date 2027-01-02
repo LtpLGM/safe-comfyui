@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import os
+import sys
 import threading
 from typing import Any, Literal
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-__version__ = "0.7.0"
+__version__ = "1.1.0"
 
 
 def get_comfyui_version() -> str:
@@ -335,6 +336,15 @@ def reset_config() -> None:
         encrypted_store.encrypted_store.clear_memory()
         encrypted_store.encrypted_store.set_passphrase(DEFAULT_SAFE_PASSPHRASE)
         senc_weights.clear_weight_passphrase()
+
+        vg_mod = sys.modules.get(f"{__name__}.vfs_guard")
+        if vg_mod is None:
+            try:
+                from . import vfs_guard as vg_mod
+            except ImportError:
+                vg_mod = None
+        if vg_mod is not None and hasattr(vg_mod, "reset_vfs_guard"):
+            vg_mod.reset_vfs_guard()
 
 
 __all__ = [

@@ -1,4 +1,4 @@
-/* Safe-ComfyUI v0.4.0 Model Hub Sidebar Styles */
+/* Safe-ComfyUI v1.1.0 Model Hub Sidebar Styles */
 
 .scy-hub {
   display: flex;
@@ -108,6 +108,16 @@
   background: rgba(245, 158, 11, 0.35);
 }
 
+.scy-btn-move {
+  background: rgba(20, 184, 166, 0.16);
+  border-color: rgba(45, 212, 191, 0.42);
+  color: #5eead4;
+}
+
+.scy-btn-move:hover:not(:disabled) {
+  background: rgba(20, 184, 166, 0.3);
+}
+
 .scy-btn-danger {
   background: rgba(239, 68, 68, 0.2);
   border-color: rgba(248, 113, 113, 0.45);
@@ -164,7 +174,12 @@
 .scy-dot-remote { background: #9ca3af; }
 .scy-dot-local { background: #fb923c; }
 
+/* Dismissible Error & Info Banners */
 .scy-banner-error {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
   margin: 6px 12px 0;
   padding: 6px 8px;
   border-radius: 6px;
@@ -172,6 +187,45 @@
   border: 1px solid rgba(248, 113, 113, 0.35);
   color: #fca5a5;
   font-size: 11px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  flex-shrink: 0;
+}
+
+.scy-banner-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.scy-banner-close {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.75;
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 13px;
+  line-height: 1.2;
+}
+
+.scy-banner-close:hover {
+  opacity: 1;
+}
+
+.scy-banner-warn {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.15);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  color: #fde68a;
+  font-size: 11px;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -183,6 +237,7 @@
   border: 1px solid rgba(96, 165, 250, 0.35);
   color: #bfdbfe;
   font-size: 11px;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -223,6 +278,12 @@
 .scy-select {
   width: auto;
   min-width: 110px;
+}
+
+/* UI-6: Fix native dropdown <option> contrast on dark themes */
+.scy-select option {
+  background: var(--comfy-menu-bg, #1f2025);
+  color: var(--fg-color, #e5e7eb);
 }
 
 .scy-mode-group {
@@ -283,8 +344,10 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 11px;
   cursor: pointer;
+  user-select: none;
 }
 
 .scy-transfers-list {
@@ -292,7 +355,7 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
-  max-height: 150px;
+  max-height: 160px;
   overflow-y: auto;
 }
 
@@ -311,6 +374,13 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
+}
+
+/* UI-6: Ensure long task filenames truncate instead of pushing cancel button offscreen */
+.scy-transfer-top .scy-model-name {
+  min-width: 0;
+  flex: 1;
 }
 
 /* Filter Toolbar */
@@ -357,6 +427,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 4px 2px 6px;
   font-weight: 600;
   font-size: 12px;
@@ -376,6 +447,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   padding: 6px 9px;
   cursor: pointer;
   user-select: none;
@@ -388,6 +460,22 @@
   background: rgba(255, 255, 255, 0.06);
 }
 
+.scy-cat-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scy-cat-hint {
+  font-weight: 400;
+  font-size: 10px;
+  color: var(--descrip-text, #9ca3af);
+}
+
 .scy-cat-count {
   font-size: 11px;
   font-weight: 400;
@@ -395,6 +483,7 @@
   padding: 0 6px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.07);
+  flex-shrink: 0;
 }
 
 .scy-model-list {
@@ -468,6 +557,12 @@
   color: var(--descrip-text, #9ca3af);
 }
 
+/* UI-6: Wrap long relative paths cleanly inside sidebar */
+.scy-model-meta span {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .scy-badge {
   display: inline-flex;
   align-items: center;
@@ -490,6 +585,24 @@
 .scy-badge-synced {
   background: rgba(52, 211, 153, 0.14);
   color: #6ee7b7;
+}
+
+.scy-badge-synced-enc {
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
+  border: 1px solid rgba(16, 185, 129, 0.32);
+}
+
+.scy-badge-local-exists {
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+  border: 1px solid rgba(74, 222, 128, 0.35);
+}
+
+.scy-badge-folder {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  text-transform: none;
 }
 
 .scy-badge-civitai {
@@ -528,9 +641,14 @@
   background: linear-gradient(90deg, #f59e0b, #fb923c);
 }
 
+.scy-progress-fill.move {
+  background: linear-gradient(90deg, #14b8a6, #2dd4bf);
+}
+
 .scy-progress-text {
   display: flex;
   justify-content: space-between;
+  gap: 8px;
   font-size: 10px;
   color: var(--descrip-text, #9ca3af);
 }
@@ -540,7 +658,7 @@
   position: fixed;
   z-index: 99999;
   min-width: 195px;
-  max-width: 260px;
+  max-width: 280px;
   max-height: 320px;
   overflow-y: auto;
   padding: 4px;
@@ -592,6 +710,7 @@
   border-radius: 4px;
   background: rgba(16, 185, 129, 0.22);
   color: #6ee7b7;
+  flex-shrink: 0;
 }
 
 .scy-empty {
@@ -599,4 +718,117 @@
   text-align: center;
   color: var(--descrip-text, #9ca3af);
   font-size: 12px;
+}
+
+/* Move Directory Modal */
+.scy-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+  background: rgba(0, 0, 0, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.scy-modal {
+  width: 100%;
+  max-width: 460px;
+  max-height: 90vh;
+  overflow-y: auto;
+  border-radius: 10px;
+  background: var(--comfy-menu-bg, #1f2025);
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.18));
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.65);
+  color: var(--fg-color, #e5e7eb);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+}
+
+.scy-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.scy-modal-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.scy-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+}
+
+.scy-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.scy-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--descrip-text, #9ca3af);
+}
+
+.scy-info-box {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.scy-scope-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.scy-scope-option {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 12px;
+}
+
+.scy-scope-option.selected {
+  border-color: rgba(45, 212, 191, 0.55);
+  background: rgba(20, 184, 166, 0.12);
+}
+
+.scy-scope-option.disabled {
+  opacity: 0.45;
+}
+
+.scy-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  cursor: pointer;
 }

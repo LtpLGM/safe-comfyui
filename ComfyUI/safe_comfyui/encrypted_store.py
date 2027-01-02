@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
 import os
 import re
 import struct
+import sys
 import threading
 import time
 from typing import Any, Callable, Literal
@@ -56,6 +58,37 @@ _SVG_METADATA_RE = re.compile(
 _SVG_COMMENT_RE = re.compile(rb"<!--.*?-->", flags=re.DOTALL)
 
 
+_ORIG_OS_PATH_EXISTS = os.path.exists
+
+
+@contextlib.contextmanager
+def _vfs_bypass_ctx():
+    """Enter vfs_guard_bypass() if safe_comfyui.vfs_guard is loaded, avoiding circular imports."""
+    mod = sys.modules.get("safe_comfyui.vfs_guard")
+    if mod is not None:
+        bypass = getattr(mod, "vfs_guard_bypass", None)
+        if bypass is not None:
+            with bypass():
+                yield
+            return
+    yield
+
+
+@contextlib.contextmanager
+def _vfs_staging_ctx(path: str):
+    """Register an internal staging temp file with vfs_guard if loaded, avoiding circular imports."""
+    mod = sys.modules.get("safe_comfyui.vfs_guard")
+    reg = getattr(mod, "register_internal_staging", None) if mod is not None else None
+    unreg = getattr(mod, "unregister_internal_staging", None) if mod is not None else None
+    if reg is not None:
+        reg(path)
+    try:
+        yield
+    finally:
+        if unreg is not None:
+            unreg(path)
+
+
 def is_scfs_data(data: bytes) -> bool:
     """Return True if raw bytes begin with a valid SCFS v1 header prefix."""
     return len(data) >= len(SCFS_PREFIX) + SCFS_NONCE_LEN + SCFS_TAG_LEN and data[:4] == SCFS_MAGIC
@@ -64,8 +97,9 @@ def is_scfs_data(data: bytes) -> bool:
 def is_scfs_file(path: str) -> bool:
     """Return True if the file at path starts with SCFS magic bytes."""
     try:
-        with open(path, "rb") as fh:
-            return fh.read(4) == SCFS_MAGIC
+        with _vfs_bypass_ctx():
+            with open(path, "rb") as fh:
+                return fh.read(4) == SCFS_MAGIC
     except OSError:
         return False
 
@@ -256,8 +290,37 @@ class StoreKeyManager:
             self._key = bytearray()
 
 
+def _strip_win_extended_prefix(p: str) -> str:
+    if p[:8].lower() == "\\\\?\\unc\\":
+        return "\\\\" + p[8:]
+    if p.startswith("\\\\?\\"):
+        return p[4:]
+    return p
+
+
 def _normalize_path(path: os.PathLike | str) -> str:
-    return os.path.normcase(os.path.abspath(os.fspath(path)))
+    p = _strip_win_extended_prefix(os.fsdecode(os.fspath(path)))
+    abs_p = os.path.abspath(p)
+    try:
+        if _ORIG_OS_PATH_EXISTS(abs_p):
+            resolved = os.path.realpath(abs_p)
+        else:
+            tail: list[str] = []
+            cur = abs_p
+            while cur:
+                parent, name = os.path.split(cur)
+                if not name or parent == cur:
+                    break
+                tail.append(name)
+                cur = parent
+                if _ORIG_OS_PATH_EXISTS(cur):
+                    break
+            real_cur = os.path.realpath(cur) if cur else abs_p
+            resolved = os.path.join(real_cur, *reversed(tail)) if tail else real_cur
+    except (OSError, ValueError):
+        resolved = abs_p
+    resolved = _strip_win_extended_prefix(resolved)
+    return os.path.normcase(resolved)
 
 
 class EncryptedFileStore:
@@ -365,41 +428,50 @@ class EncryptedFileStore:
     def _ensure_mem_parents_locked(self, orig_abs_path: str) -> None:
         parent = os.path.dirname(orig_abs_path)
         while parent and parent != os.path.dirname(parent):
-            norm_parent = os.path.normcase(parent)
+            norm_parent = _normalize_path(parent)
             if norm_parent not in self._mem_dirs:
                 self._mem_dirs[norm_parent] = os.path.basename(parent)
             if os.path.isdir(parent):
                 break
             parent = os.path.dirname(parent)
 
-    def write_bytes(self, path: os.PathLike | str, data: bytes) -> None:
+    def write_bytes(
+        self,
+        path: os.PathLike | str,
+        data: bytes,
+        *,
+        force_memory: bool = False,
+    ) -> None:
         """Encrypt in memory first, then store in RAM or write SCFS ciphertext atomically."""
         orig_abs = os.path.abspath(os.fspath(path))
-        norm = os.path.normcase(orig_abs)
+        norm = _normalize_path(orig_abs)
         envelope = self.encrypt_bytes(data)
 
         with self._lock:
-            if self._is_memory_path_locked(norm):
+            if force_memory or self._is_memory_path_locked(norm):
                 self._ensure_mem_parents_locked(orig_abs)
                 self._mem_blobs[norm] = (os.path.basename(orig_abs), envelope, time.time_ns())
                 return
+            self._mem_blobs.pop(norm, None)
 
-        parent = os.path.dirname(orig_abs)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = f"{orig_abs}.{uuid.uuid4().hex}.scfs.tmp"
-        try:
-            with open(tmp_path, "wb") as fh:
-                fh.write(envelope)
-                fh.flush()
-            os.replace(tmp_path, orig_abs)
-        except Exception:
-            try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except OSError:
-                pass
-            raise
+        with _vfs_bypass_ctx():
+            parent = os.path.dirname(orig_abs)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{orig_abs}.{uuid.uuid4().hex}.scfs.tmp"
+            with _vfs_staging_ctx(tmp_path):
+                try:
+                    with open(tmp_path, "wb") as fh:
+                        fh.write(envelope)
+                        fh.flush()
+                    os.replace(tmp_path, orig_abs)
+                except Exception:
+                    try:
+                        if os.path.exists(tmp_path):
+                            os.remove(tmp_path)
+                    except OSError:
+                        pass
+                    raise
 
     def read_bytes(
         self,
@@ -409,15 +481,16 @@ class EncryptedFileStore:
     ) -> bytes:
         """Read and decrypt bytes from RAM store or disk (supports both SCFS ciphertext and plaintext)."""
         orig_abs = os.path.abspath(os.fspath(path))
-        norm = os.path.normcase(orig_abs)
+        norm = _normalize_path(orig_abs)
 
         with self._lock:
             mem_entry = self._mem_blobs.get(norm)
             if mem_entry is not None:
                 return self.decrypt_bytes(mem_entry[1])
 
-        with open(orig_abs, "rb") as fh:
-            raw = fh.read()
+        with _vfs_bypass_ctx():
+            with open(orig_abs, "rb") as fh:
+                raw = fh.read()
 
         if len(raw) >= 4 and raw[:4] == SCFS_MAGIC:
             return self.decrypt_bytes(raw)
@@ -440,7 +513,7 @@ class EncryptedFileStore:
 
     def exists(self, path: os.PathLike | str) -> bool:
         orig_abs = os.path.abspath(os.fspath(path))
-        norm = os.path.normcase(orig_abs)
+        norm = _normalize_path(orig_abs)
         with self._lock:
             if norm in self._mem_blobs or norm in self._mem_dirs:
                 return True
@@ -448,7 +521,7 @@ class EncryptedFileStore:
 
     def isfile(self, path: os.PathLike | str) -> bool:
         orig_abs = os.path.abspath(os.fspath(path))
-        norm = os.path.normcase(orig_abs)
+        norm = _normalize_path(orig_abs)
         with self._lock:
             if norm in self._mem_blobs:
                 return True
@@ -458,7 +531,7 @@ class EncryptedFileStore:
 
     def isdir(self, path: os.PathLike | str) -> bool:
         orig_abs = os.path.abspath(os.fspath(path))
-        norm = os.path.normcase(orig_abs)
+        norm = _normalize_path(orig_abs)
         with self._lock:
             if norm in self._mem_dirs:
                 return True
@@ -468,7 +541,7 @@ class EncryptedFileStore:
 
     def getsize(self, path: os.PathLike | str) -> int:
         orig_abs = os.path.abspath(os.fspath(path))
-        norm = os.path.normcase(orig_abs)
+        norm = _normalize_path(orig_abs)
         with self._lock:
             mem_entry = self._mem_blobs.get(norm)
             if mem_entry is not None:
@@ -481,7 +554,7 @@ class EncryptedFileStore:
 
     def getmtime_ns(self, path: os.PathLike | str) -> int:
         orig_abs = os.path.abspath(os.fspath(path))
-        norm = os.path.normcase(orig_abs)
+        norm = _normalize_path(orig_abs)
         with self._lock:
             mem_entry = self._mem_blobs.get(norm)
             if mem_entry is not None:
@@ -492,7 +565,7 @@ class EncryptedFileStore:
 
     def getmtime(self, path: os.PathLike | str) -> float:
         orig_abs = os.path.abspath(os.fspath(path))
-        norm = os.path.normcase(orig_abs)
+        norm = _normalize_path(orig_abs)
         with self._lock:
             mem_entry = self._mem_blobs.get(norm)
             if mem_entry is not None:
@@ -503,7 +576,7 @@ class EncryptedFileStore:
 
     def listdir(self, dir_path: os.PathLike | str) -> list[str]:
         orig_abs = os.path.abspath(os.fspath(dir_path))
-        norm_dir = os.path.normcase(orig_abs)
+        norm_dir = _normalize_path(orig_abs)
         dir_prefix = norm_dir if norm_dir.endswith(os.sep) else norm_dir + os.sep
         seen: dict[str, str] = {}
         exists_in_mem = False
@@ -551,29 +624,37 @@ class EncryptedFileStore:
 
     def remove(self, path: os.PathLike | str) -> None:
         orig_abs = os.path.abspath(os.fspath(path))
-        norm = os.path.normcase(orig_abs)
+        norm = _normalize_path(orig_abs)
         removed = False
         with self._lock:
             if norm in self._mem_blobs:
                 del self._mem_blobs[norm]
                 removed = True
-        if os.path.exists(orig_abs):
-            os.remove(orig_abs)
-            removed = True
+        with _vfs_bypass_ctx():
+            if os.path.exists(orig_abs):
+                os.remove(orig_abs)
+                removed = True
         if not removed:
             raise FileNotFoundError(f"File not found: {orig_abs}")
 
-    def makedirs(self, dir_path: os.PathLike | str, exist_ok: bool = True) -> None:
+    def makedirs(
+        self,
+        dir_path: os.PathLike | str,
+        exist_ok: bool = True,
+        *,
+        force_memory: bool = False,
+    ) -> None:
         orig_abs = os.path.abspath(os.fspath(dir_path))
-        norm = os.path.normcase(orig_abs)
+        norm = _normalize_path(orig_abs)
         with self._lock:
-            if self._is_memory_path_locked(norm):
+            if force_memory or self._is_memory_path_locked(norm):
                 if not exist_ok and norm in self._mem_dirs:
                     raise FileExistsError(f"Virtual directory already exists: {orig_abs}")
                 self._ensure_mem_parents_locked(os.path.join(orig_abs, "_placeholder"))
                 self._mem_dirs[norm] = os.path.basename(orig_abs)
                 return
-        os.makedirs(orig_abs, exist_ok=exist_ok)
+        with _vfs_bypass_ctx():
+            os.makedirs(orig_abs, exist_ok=exist_ok)
 
     def move(self, src: os.PathLike | str, dst: os.PathLike | str) -> None:
         data = self.read_bytes(src, allow_plaintext=True)
@@ -655,29 +736,31 @@ def encrypt_file_scfs(
     """Encrypt a plaintext file into SCFS v1.0.0 format. Returns False if already SCFS."""
     src_abs = os.path.abspath(os.fspath(src))
     dst_abs = os.path.abspath(os.fspath(dst)) if dst is not None else src_abs
-    with open(src_abs, "rb") as fh:
-        raw = fh.read()
-    if is_scfs_data(raw):
-        return False
-    store = EncryptedFileStore(StoreKeyManager(passphrase=passphrase), mode="encrypted", memory_temp=False)
-    envelope = store.encrypt_bytes(raw)
-    parent = os.path.dirname(dst_abs)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{dst_abs}.{uuid.uuid4().hex}.scfs.tmp"
-    try:
-        with open(tmp_path, "wb") as fh:
-            fh.write(envelope)
-            fh.flush()
-        os.replace(tmp_path, dst_abs)
-    except Exception:
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
-        raise
-    return True
+    with _vfs_bypass_ctx():
+        with open(src_abs, "rb") as fh:
+            raw = fh.read()
+        if is_scfs_data(raw):
+            return False
+        store = EncryptedFileStore(StoreKeyManager(passphrase=passphrase), mode="encrypted", memory_temp=False)
+        envelope = store.encrypt_bytes(raw)
+        parent = os.path.dirname(dst_abs)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{dst_abs}.{uuid.uuid4().hex}.scfs.tmp"
+        with _vfs_staging_ctx(tmp_path):
+            try:
+                with open(tmp_path, "wb") as fh:
+                    fh.write(envelope)
+                    fh.flush()
+                os.replace(tmp_path, dst_abs)
+            except Exception:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+                raise
+        return True
 
 
 def decrypt_file_scfs(
@@ -689,29 +772,30 @@ def decrypt_file_scfs(
     """Decrypt an SCFS v1.0.0 file to plaintext. Returns False if not SCFS."""
     src_abs = os.path.abspath(os.fspath(src))
     dst_abs = os.path.abspath(os.fspath(dst)) if dst is not None else src_abs
-    with open(src_abs, "rb") as fh:
-        raw = fh.read()
-    if not is_scfs_data(raw):
-        return False
-    store = EncryptedFileStore(StoreKeyManager(passphrase=passphrase), mode="encrypted", memory_temp=False)
-    plain = store.decrypt_bytes(raw)
-    parent = os.path.dirname(dst_abs)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{dst_abs}.{uuid.uuid4().hex}.plain.tmp"
-    try:
-        with open(tmp_path, "wb") as fh:
-            fh.write(plain)
-            fh.flush()
-        os.replace(tmp_path, dst_abs)
-    except Exception:
+    with _vfs_bypass_ctx():
+        with open(src_abs, "rb") as fh:
+            raw = fh.read()
+        if not is_scfs_data(raw):
+            return False
+        store = EncryptedFileStore(StoreKeyManager(passphrase=passphrase), mode="encrypted", memory_temp=False)
+        plain = store.decrypt_bytes(raw)
+        parent = os.path.dirname(dst_abs)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{dst_abs}.{uuid.uuid4().hex}.plain.tmp"
         try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
-        raise
-    return True
+            with open(tmp_path, "wb") as fh:
+                fh.write(plain)
+                fh.flush()
+            os.replace(tmp_path, dst_abs)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+        return True
 
 
 __all__ = [

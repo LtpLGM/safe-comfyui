@@ -4,26 +4,31 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict, dataclass, field
+import errno
 import logging
 import os
+import posixpath
+import re
 import tempfile
 import threading
 import time
 import uuid
 from typing import Any, Callable
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import aiohttp
 
 import folder_paths
 import safe_comfyui
 from safe_comfyui.repo_providers import (
+    _CATEGORY_ALIASES,
     ALL_MODEL_EXTENSIONS,
     RepoFile,
     RepoInspectResult,
     build_auth_headers,
     extract_single_file_from_git,
     inspect_repository,
+    move_file_in_repo,
     normalize_category,
     resolve_effective_token,
     upload_file_to_repo,
@@ -63,6 +68,95 @@ DEFAULT_CHUNK_THRESHOLD_BYTES = 16 * 1024 * 1024  # 16 MiB
 DEFAULT_STREAM_BUFFER_BYTES = 512 * 1024  # 512 KiB
 DEFAULT_PRIMARY_CACHE_TTL_SEC = 60.0
 
+_WINDOWS_INVALID_CHARS_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset({
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "token",
+    "access_token",
+    "api_key",
+    "apikey",
+    "key",
+    "sig",
+    "signature",
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+})
+_ACTIVE_TASK_STATUSES = frozenset({
+    "queued",
+    "encrypting",
+    "downloading",
+    "uploading",
+    "moving_remote",
+    "moving_local",
+})
+
+_CATEGORY_DISPLAY_HINTS: dict[str, str] = {
+    "checkpoints": "主模型 / checkpoint",
+    "loras": "LoRA 微调 / lora",
+    "controlnet": "控制网 / controlnet",
+    "vae": "变分自编码器 / vae",
+    "diffusion_models": "扩散模型 / unet",
+    "text_encoders": "文本编码器 / clip",
+    "clip_vision": "视觉编码器 / clip_vision",
+    "upscale_models": "放大模型 / upscaler",
+    "embeddings": "词嵌入 / textual_inversion",
+    "style_models": "风格模型 / style_model",
+    "latent_upscale_models": "潜空间放大 / latent_upscale",
+    "hypernetworks": "超网络 / hypernetwork",
+    "gligen": "GLIGEN / gligen",
+    "photomaker": "PhotoMaker / photomaker",
+    "model_patches": "模型补丁 / model_patch",
+    "audio_encoders": "音频编码器 / audio_encoder",
+    "vae_approx": "快速预览 VAE / vae_approx",
+    "LLM": "大语言模型 / llm",
+}
+
+
+class TransferConflictError(RuntimeError):
+    """Raised when an active transfer conflicts with a requested download, upload, or move."""
+
+
+class PrimaryRepoUnavailableError(RuntimeError):
+    """Raised when primary remote repo is configured but its index is unavailable (fail-closed)."""
+
+
+def _is_controlled_path(path: str) -> bool:
+    for getter_name in ("get_output_directory", "get_temp_directory", "get_user_directory"):
+        getter = getattr(folder_paths, getter_name, None)
+        if callable(getter):
+            ctrl_dir = getter()
+            if ctrl_dir and folder_paths.is_within_directory(ctrl_dir, path):
+                return True
+    return False
+
+
+def get_safe_category_folders(canonical: str) -> list[str]:
+    """Return disk directories for canonical category excluding output/temp/user controlled paths."""
+    if canonical in folder_paths.folder_names_and_paths:
+        raw_dirs = list(folder_paths.get_folder_paths(canonical))
+    else:
+        raw_dirs = []
+    safe_dirs = [d for d in raw_dirs if d and not _is_controlled_path(d)]
+    if not safe_dirs:
+        safe_dirs = [os.path.join(folder_paths.models_dir, canonical)]
+    return safe_dirs
+
+
+def _aliases_for_category(canonical: str) -> list[str]:
+    aliases = sorted({
+        alias for alias, target in _CATEGORY_ALIASES.items()
+        if target == canonical and alias != canonical
+    })
+    return aliases
+
 
 def list_available_categories() -> list[dict[str, Any]]:
     """Return ordered list of valid ComfyUI model folder categories and their disk directories."""
@@ -75,11 +169,22 @@ def list_available_categories() -> list[dict[str, Any]]:
 
     result: list[dict[str, Any]] = []
     for cat in ordered:
-        dirs = list(folder_paths.get_folder_paths(cat))
+        dirs = get_safe_category_folders(cat)
+        preferred_idx = 0
+        for idx, d in enumerate(dirs):
+            if os.path.basename(os.path.normpath(d)).lower() == cat.lower():
+                preferred_idx = idx
+                break
+        preferred_dir = dirs[preferred_idx]
+        aliases = _aliases_for_category(cat)
+        hint = _CATEGORY_DISPLAY_HINTS.get(cat) or (f"{cat} ({', '.join(aliases)})" if aliases else cat)
         result.append({
             "name": cat,
             "folders": dirs,
-            "default_folder": dirs[0] if dirs else os.path.join(folder_paths.models_dir, cat),
+            "default_folder": preferred_dir,
+            "default_path_index": preferred_idx,
+            "aliases": aliases,
+            "display_hint": hint,
         })
     return result
 
@@ -91,24 +196,30 @@ def scan_local_models() -> dict[str, list[dict[str, Any]]]:
 
     for cat_info in categories:
         cat = cat_info["name"]
-        seen_rel: set[str] = set()
+        seen_keys: set[tuple[str, int, str]] = set()
         items: list[dict[str, Any]] = []
         for path_index, root_dir in enumerate(cat_info["folders"]):
             if not root_dir or not os.path.isdir(root_dir):
                 continue
+            folder_label = os.path.basename(os.path.normpath(root_dir)) or cat
             for dirpath, subdirs, filenames in os.walk(root_dir, followlinks=True):
                 subdirs[:] = [d for d in subdirs if not d.startswith(".") and d != ".git"]
                 for fname in filenames:
-                    if fname.startswith(".") or fname.endswith(".scydownload.part"):
+                    if (
+                        fname.startswith(".")
+                        or fname.endswith(".scydownload.part")
+                        or fname.endswith(".scymove.part")
+                    ):
                         continue
                     ext = os.path.splitext(fname)[1].lower()
                     if ext not in ALL_MODEL_EXTENSIONS:
                         continue
                     full_path = os.path.join(dirpath, fname)
                     rel_path = os.path.relpath(full_path, root_dir).replace("\\", "/")
-                    if rel_path in seen_rel:
+                    dedup_key = (cat, path_index, os.path.normcase(rel_path))
+                    if dedup_key in seen_keys:
                         continue
-                    seen_rel.add(rel_path)
+                    seen_keys.add(dedup_key)
                     try:
                         st = os.stat(full_path)
                         size = int(st.st_size)
@@ -122,66 +233,122 @@ def scan_local_models() -> dict[str, list[dict[str, Any]]]:
                         "relative_path": rel_path,
                         "full_path": full_path,
                         "path_index": path_index,
+                        "base_dir": root_dir,
+                        "folder_label": folder_label,
                         "size": size,
                         "mtime": mtime,
                         "ext": ext,
                         "is_encrypted": (ext == ".senc"),
                         "sync_status": "local",
+                        "sync_status_detail": "local",
                         "download_url": None,
                         "provider": None,
                     })
-        items.sort(key=lambda x: x["relative_path"].lower())
+        items.sort(key=lambda x: (x["relative_path"].lower(), x["path_index"]))
         by_category[cat] = items
 
     return by_category
 
 
 def _sanitize_relative_subpath(raw_subpath: str) -> str:
-    cleaned = (raw_subpath or "").replace("\\", "/").strip()
-    if not cleaned:
+    if raw_subpath is None:
         raise ValueError("目标文件名不能为空")
-    parts = [p for p in cleaned.split("/") if p]
-    if not parts:
+    raw = str(raw_subpath).replace("\\", "/")
+    if not raw.strip():
         raise ValueError("目标文件名不能为空")
+    stripped_outer = raw.strip("/")
+    if not stripped_outer:
+        raise ValueError("目标文件名不能为空")
+    parts = stripped_outer.split("/")
     for part in parts:
-        if part in (".", "..") or ":" in part or "\x00" in part:
+        if not part or part in (".", ".."):
             raise ValueError(f"非法的目标路径片段: {part}")
+        if _WINDOWS_INVALID_CHARS_RE.search(part):
+            raise ValueError(f"目标路径包含非法字符: {part}")
+        if part.endswith(" ") or part.endswith("."):
+            raise ValueError(f"目标路径片段不能以空格或点结尾: {part}")
+        stem = part.split(".", 1)[0].upper()
+        if part.upper() in _WINDOWS_RESERVED_DEVICE_NAMES or stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+            raise ValueError(f"目标路径包含 Windows 保留设备名: {part}")
     return "/".join(parts)
 
 
-def resolve_download_target(category: str, relative_subpath: str) -> tuple[str, str, str]:
+def resolve_download_target(
+    category: str,
+    relative_subpath: str,
+    path_index: int | None = None,
+) -> tuple[str, str, str]:
     """Validate category & relative_subpath and return (canonical_category, clean_rel, abs_dest_path)."""
     canonical = normalize_category(category)
-    valid_names = {c["name"] for c in list_available_categories()}
-    if canonical not in valid_names:
+    categories = list_available_categories()
+    cat_map = {c["name"]: c for c in categories}
+    if canonical not in cat_map:
         raise ValueError(f"不支持的模型分类目录: {category}")
 
     clean_rel = _sanitize_relative_subpath(relative_subpath)
-    folders = folder_paths.get_folder_paths(canonical)
-    base_dir = folders[0] if folders else os.path.join(folder_paths.models_dir, canonical)
+    cat_info = cat_map[canonical]
+    folders = cat_info["folders"]
+    if path_index is not None:
+        if isinstance(path_index, bool) or not isinstance(path_index, int) or path_index < 0 or path_index >= len(folders):
+            raise ValueError(f"无效的目录索引 path_index={path_index}")
+        base_dir = folders[path_index]
+    else:
+        base_dir = cat_info["default_folder"]
+
     base_dir = os.path.abspath(base_dir)
+    if _is_controlled_path(base_dir):
+        raise ValueError("拒绝写入受控目录 (output/temp/user)")
     dest_path = os.path.abspath(os.path.join(base_dir, *clean_rel.split("/")))
 
-    if not folder_paths.is_within_directory(base_dir, dest_path):
+    if not folder_paths.is_within_directory(base_dir, dest_path) or _is_controlled_path(dest_path):
         raise ValueError("检测到非法路径穿越，已拒绝写入目标路径")
     return canonical, clean_rel, dest_path
 
 
-def resolve_local_model_path(category: str, relative_path: str) -> tuple[str, str, str]:
-    """Locate an existing local model file safely within configured ComfyUI model directories."""
+def _resolve_local_model_with_base(
+    category: str,
+    relative_path: str,
+    path_index: int | None = None,
+) -> tuple[str, str, str, str]:
     canonical = normalize_category(category)
     valid_names = {c["name"] for c in list_available_categories()}
     if canonical not in valid_names:
         raise ValueError(f"不支持的模型分类目录: {category}")
 
     clean_rel = _sanitize_relative_subpath(relative_path)
-    for root_dir in folder_paths.get_folder_paths(canonical):
+    folders = get_safe_category_folders(canonical)
+    if path_index is not None:
+        if isinstance(path_index, bool) or not isinstance(path_index, int) or path_index < 0 or path_index >= len(folders):
+            raise ValueError(f"无效的目录索引 path_index={path_index}")
+        search_dirs = [folders[path_index]]
+    else:
+        search_dirs = folders
+
+    for root_dir in search_dirs:
         base_dir = os.path.abspath(root_dir)
+        if _is_controlled_path(base_dir):
+            continue
         candidate = os.path.abspath(os.path.join(base_dir, *clean_rel.split("/")))
-        if folder_paths.is_within_directory(base_dir, candidate) and os.path.isfile(candidate):
-            return canonical, clean_rel, candidate
+        if (
+            folder_paths.is_within_directory(base_dir, candidate)
+            and not _is_controlled_path(candidate)
+            and os.path.isfile(candidate)
+        ):
+            return canonical, clean_rel, candidate, base_dir
 
     raise FileNotFoundError(f"本地未找到模型文件: {canonical}/{clean_rel}")
+
+
+def resolve_local_model_path(
+    category: str,
+    relative_path: str,
+    path_index: int | None = None,
+) -> tuple[str, str, str]:
+    """Locate an existing local model file safely within configured ComfyUI model directories."""
+    canonical, clean_rel, candidate, _ = _resolve_local_model_with_base(
+        category, relative_path, path_index=path_index
+    )
+    return canonical, clean_rel, candidate
 
 
 def invalidate_comfyui_model_caches() -> None:
@@ -214,8 +381,8 @@ def _emit_ws_event(event_name: str, payload: dict[str, Any]) -> None:
 @dataclass
 class TransferTask:
     task_id: str
-    direction: str  # "download" | "upload"
-    status: str  # queued | encrypting | downloading | uploading | completed | failed | cancelled
+    direction: str  # "download" | "upload" | "move"
+    status: str  # queued | encrypting | downloading | uploading | moving_remote | moving_local | completed | failed | cancelled
     provider: str
     name: str
     category: str
@@ -227,6 +394,15 @@ class TransferTask:
     chunks: int = 1
     upload_mode: str | None = None  # raw | encrypt_senc
     remote_path: str | None = None
+    source_url: str | None = None
+    display_path: str | None = None
+    dst_category: str | None = None
+    dst_relative_path: str | None = None
+    src_path_index: int | None = None
+    dst_path_index: int | None = None
+    partial: bool = False
+    local_moved: bool | None = None
+    remote_moved: bool | None = None
     error: str | None = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
@@ -248,13 +424,15 @@ class PrimaryRepoCache:
     def __init__(self, ttl_seconds: float = DEFAULT_PRIMARY_CACHE_TTL_SEC) -> None:
         self._ttl = ttl_seconds
         self._lock = threading.RLock()
-        self._key: tuple[str, str, str] | None = None
+        self._key: tuple[str, str, str, str] | None = None
         self._result: RepoInspectResult | None = None
         self._fetched_at: float = 0.0
         self._error: str | None = None
+        self._epoch: int = 0
 
     def invalidate(self) -> None:
         with self._lock:
+            self._epoch += 1
             self._result = None
             self._fetched_at = 0.0
             self._error = None
@@ -269,39 +447,56 @@ class PrimaryRepoCache:
         if not info["configured"]:
             return None, None
 
-        cache_key = (info["repo"], info["provider"], info["revision"])
-        now = time.monotonic()
-        with self._lock:
-            if (
-                not force_refresh
-                and self._key == cache_key
-                and self._result is not None
-                and (now - self._fetched_at) < self._ttl
-            ):
-                return self._result, None
+        cache_key = (info["repo"], info["provider"], info["revision"], info["hf_endpoint"])
+        last_res: RepoInspectResult | None = None
 
-        try:
-            res = await inspect_repository(
-                info["repo"],
-                provider=info["provider"],
-                mode="scy_models",
-                revision=info["revision"] or None,
-                endpoint=info["hf_endpoint"] or None,
-                session=session,
-            )
+        for attempt in range(3):
+            now = time.monotonic()
             with self._lock:
-                self._key = cache_key
-                self._result = res
-                self._fetched_at = time.monotonic()
-                self._error = None
-            return res, None
-        except Exception as exc:
-            err_msg = str(exc)
-            logger.warning("Primary remote repository inspection failed: %s", err_msg)
+                if (
+                    not force_refresh
+                    and attempt == 0
+                    and self._key == cache_key
+                    and self._result is not None
+                    and (now - self._fetched_at) < self._ttl
+                ):
+                    return self._result, None
+                req_epoch = self._epoch
+
+            try:
+                res = await inspect_repository(
+                    info["repo"],
+                    provider=info["provider"],
+                    mode="scy_models",
+                    revision=info["revision"] or None,
+                    endpoint=info["hf_endpoint"] or None,
+                    session=session,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                logger.warning("Primary remote repository inspection failed: %s", err_msg)
+                with self._lock:
+                    if req_epoch == self._epoch:
+                        self._key = cache_key
+                        self._result = None
+                        self._fetched_at = 0.0
+                        self._error = err_msg
+                        return None, err_msg
+                if attempt < 2:
+                    continue
+                return None, err_msg
+
+            last_res = res
             with self._lock:
-                self._key = cache_key
-                self._error = err_msg
-            return None, err_msg
+                if req_epoch == self._epoch:
+                    self._key = cache_key
+                    self._result = res
+                    self._fetched_at = time.monotonic()
+                    self._error = None
+                    return res, None
+            force_refresh = True
+
+        return last_res, None
 
 
 async def get_local_and_primary_models(
@@ -322,13 +517,21 @@ async def get_local_and_primary_models(
     if primary_info["configured"]:
         primary_result, primary_error = await cache.get(force_refresh=refresh_primary, session=session)
 
-    # Index remote files by (category, relative_subpath)
-    remote_map: dict[tuple[str, str], RepoFile] = {}
+    # Index remote files by (category, relative_subpath) and normcase fallback
+    remote_map: dict[tuple[str, str], tuple[str, RepoFile]] = {}
+    remote_norm_map: dict[tuple[str, str], tuple[str, RepoFile]] = {}
     if primary_result is not None:
         for rf in primary_result.files:
             cat = rf.category or rf.recommended_category
             sub = (rf.relative_subpath or rf.name).replace("\\", "/").lstrip("/")
-            remote_map[(cat, sub)] = rf
+            remote_map[(cat, sub)] = (sub, rf)
+            remote_norm_map.setdefault((cat, os.path.normcase(sub)), (sub, rf))
+
+    def _lookup_remote(cat_name: str, sub_path: str) -> tuple[str, RepoFile] | None:
+        hit = remote_map.get((cat_name, sub_path))
+        if hit is not None:
+            return hit
+        return remote_norm_map.get((cat_name, os.path.normcase(sub_path)))
 
     merged_categories: list[dict[str, Any]] = []
     counts = {"total": 0, "local": 0, "synced": 0, "local_only": 0, "remote_only": 0}
@@ -337,29 +540,55 @@ async def get_local_and_primary_models(
     for cat_info in categories_meta:
         cat = cat_info["name"]
         local_items = list(local_by_cat.get(cat, []))
-        seen_keys: set[tuple[str, str]] = set()
+        local_rel_norm_set = {os.path.normcase(item["relative_path"]) for item in local_items}
+        matched_remote_keys: set[tuple[str, str]] = set()
         merged_items: list[dict[str, Any]] = []
 
         for item in local_items:
-            key = (cat, item["relative_path"])
-            seen_keys.add(key)
+            rel_path = item["relative_path"]
             if has_primary_index:
-                if key in remote_map:
+                matched = _lookup_remote(cat, rel_path)
+                if matched is not None:
+                    rf_sub, rf = matched
                     item["sync_status"] = "synced"
-                    item["remote_path"] = remote_map[key].path
+                    item["sync_status_detail"] = "synced_exact"
+                    item["remote_path"] = rf.path
+                    item["remote_relative_path"] = rf_sub
+                    matched_remote_keys.add((cat, rf_sub))
+                    matched_remote_keys.add((cat, os.path.normcase(rf_sub)))
                     counts["synced"] += 1
                 else:
-                    item["sync_status"] = "local_only"
-                    item["remote_path"] = f"scy_models/{cat}/{item['relative_path']}"
-                    counts["local_only"] += 1
+                    enc_matched: tuple[str, RepoFile] | None = None
+                    if not item["is_encrypted"]:
+                        enc_rel = posixpath.splitext(rel_path)[0] + ".senc"
+                        if os.path.normcase(enc_rel) not in local_rel_norm_set:
+                            enc_matched = _lookup_remote(cat, enc_rel)
+                    if enc_matched is not None:
+                        rf_sub, rf = enc_matched
+                        item["sync_status"] = "synced"
+                        item["sync_status_detail"] = "synced_encrypted"
+                        item["remote_path"] = rf.path
+                        item["remote_relative_path"] = rf_sub
+                        item["encrypted_remote_path"] = rf.path
+                        matched_remote_keys.add((cat, rf_sub))
+                        matched_remote_keys.add((cat, os.path.normcase(rf_sub)))
+                        counts["synced"] += 1
+                    else:
+                        item["sync_status"] = "local_only"
+                        item["sync_status_detail"] = "local_only"
+                        item["remote_path"] = f"scy_models/{cat}/{rel_path}"
+                        item["remote_relative_path"] = None
+                        counts["local_only"] += 1
             else:
                 item["sync_status"] = "local"
-                counts["local"] += 1
+                item["sync_status_detail"] = "local"
             merged_items.append(item)
 
         if has_primary_index:
-            for (rcat, rsub), rf in remote_map.items():
-                if rcat != cat or (rcat, rsub) in seen_keys:
+            for (rcat, rsub), (_sub, rf) in remote_map.items():
+                if rcat != cat:
+                    continue
+                if (rcat, rsub) in matched_remote_keys or (rcat, os.path.normcase(rsub)) in matched_remote_keys:
                     continue
                 merged_items.append({
                     "category": cat,
@@ -372,20 +601,26 @@ async def get_local_and_primary_models(
                     "ext": rf.ext,
                     "is_encrypted": rf.is_encrypted,
                     "sync_status": "remote_only",
+                    "sync_status_detail": "remote_only",
                     "download_url": rf.download_url,
                     "provider": rf.provider,
                     "remote_path": rf.path,
+                    "remote_relative_path": rsub,
                     "repo_id": primary_result.repo_id,
                     "revision": primary_result.revision,
                     "endpoint": primary_result.endpoint,
                 })
                 counts["remote_only"] += 1
 
-        merged_items.sort(key=lambda x: x["relative_path"].lower())
+        merged_items.sort(key=lambda x: (x["relative_path"].lower(), x["path_index"]))
         counts["total"] += len(merged_items)
         merged_categories.append({
             "name": cat,
             "folders": cat_info["folders"],
+            "default_folder": cat_info["default_folder"],
+            "default_path_index": cat_info["default_path_index"],
+            "aliases": cat_info["aliases"],
+            "display_hint": cat_info["display_hint"],
             "count": len(merged_items),
             "models": merged_items,
         })
@@ -394,6 +629,7 @@ async def get_local_and_primary_models(
     return {
         "categories": merged_categories,
         "available_categories": [c["name"] for c in categories_meta],
+        "category_details": categories_meta,
         "counts": counts,
         "primary_repo": {
             "configured": primary_info["configured"],
@@ -408,6 +644,118 @@ async def get_local_and_primary_models(
             "max_downloads": cfg.download_concurrency,
             "chunks_per_file": cfg.download_chunks,
         },
+    }
+
+
+def _strip_sensitive_query(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+        if not parsed.query:
+            return url
+        kept = [
+            (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if k.lower() not in _SENSITIVE_QUERY_KEYS
+        ]
+        return urlunparse(parsed._replace(query=urlencode(kept)))
+    except Exception:
+        return url
+
+
+def _is_same_local_file_case_rename(src_abs: str, dst_abs: str, clean_src_rel: str, clean_dst_rel: str) -> bool:
+    return (
+        os.path.normcase(os.path.realpath(src_abs)) == os.path.normcase(os.path.realpath(dst_abs))
+        and clean_src_rel != clean_dst_rel
+    )
+
+
+def _is_identical_local_target(src_abs: str, dst_abs: str, clean_src_rel: str, clean_dst_rel: str) -> bool:
+    src_real = os.path.realpath(src_abs)
+    dst_real = os.path.realpath(dst_abs)
+    if os.path.normcase(src_real) != os.path.normcase(dst_real):
+        return False
+    if clean_src_rel != clean_dst_rel or os.path.basename(src_abs) != os.path.basename(dst_abs):
+        return False
+    return src_real == dst_real or os.path.abspath(src_abs) == os.path.abspath(dst_abs)
+
+
+def move_local_model(
+    *,
+    src_category: str,
+    relative_path: str,
+    dst_category: str,
+    dst_relative_path: str | None = None,
+    src_path_index: int | None = None,
+    dst_path_index: int | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Move or rename a local model file safely across or within model directories."""
+    target_rel = dst_relative_path if dst_relative_path else relative_path
+    norm_src_cat, clean_src_rel, src_abs, src_base_dir = _resolve_local_model_with_base(
+        src_category, relative_path, path_index=src_path_index
+    )
+    norm_dst_cat, clean_dst_rel, dst_abs = resolve_download_target(
+        dst_category, target_rel, path_index=dst_path_index
+    )
+
+    if _is_controlled_path(src_abs) or _is_controlled_path(dst_abs):
+        raise ValueError("禁止移动受控目录 (output/temp/user) 内的文件")
+
+    if _is_identical_local_target(src_abs, dst_abs, clean_src_rel, clean_dst_rel):
+        raise ValueError("源路径与目标路径完全相同，无需移动")
+
+    is_case_rename = _is_same_local_file_case_rename(src_abs, dst_abs, clean_src_rel, clean_dst_rel)
+    if os.path.exists(dst_abs) and not overwrite and not is_case_rename:
+        raise FileExistsError(f"目标路径已存在: {norm_dst_cat}/{clean_dst_rel}")
+
+    os.makedirs(os.path.dirname(dst_abs), exist_ok=True)
+    try:
+        os.replace(src_abs, dst_abs)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        part_path = dst_abs + ".scymove.part"
+        expected_size = os.path.getsize(src_abs)
+        copied = 0
+        try:
+            with open(src_abs, "rb") as src_fh, open(part_path, "wb") as dst_fh:
+                while True:
+                    buf = src_fh.read(4 * 1024 * 1024)
+                    if not buf:
+                        break
+                    dst_fh.write(buf)
+                    copied += len(buf)
+                dst_fh.flush()
+            if copied != expected_size:
+                raise OSError(f"跨卷移动复制字节数不一致: {copied} != {expected_size}")
+            os.replace(part_path, dst_abs)
+            os.remove(src_abs)
+        except Exception:
+            try:
+                if os.path.exists(part_path):
+                    os.remove(part_path)
+            except OSError:
+                pass
+            raise
+
+    # Clean up empty subdirectories under src_base_dir (never remove src_base_dir itself)
+    src_base_real = os.path.realpath(src_base_dir)
+    cur_dir = os.path.dirname(os.path.realpath(src_abs))
+    while cur_dir and os.path.normcase(cur_dir) != os.path.normcase(src_base_real):
+        if not folder_paths.is_within_directory(src_base_real, cur_dir):
+            break
+        try:
+            os.rmdir(cur_dir)
+        except OSError:
+            break
+        cur_dir = os.path.dirname(cur_dir)
+
+    invalidate_comfyui_model_caches()
+    return {
+        "src_category": norm_src_cat,
+        "src_relative_path": clean_src_rel,
+        "dst_category": norm_dst_cat,
+        "dst_relative_path": clean_dst_rel,
+        "dst_path": dst_abs,
     }
 
 
@@ -455,6 +803,33 @@ class ModelTransferManager:
         task.updated_at = time.time()
         _emit_ws_event("safe_comfyui.transfer_progress", task.to_dict())
 
+    def _release_lock_keys(self, lock_keys: list[str], owner_id: str) -> None:
+        with self._lock:
+            for k in lock_keys:
+                if self._active_targets.get(k) == owner_id:
+                    self._active_targets.pop(k, None)
+
+    @staticmethod
+    def _local_lock_key(abs_path: str) -> str:
+        return f"local:{os.path.normcase(os.path.realpath(abs_path))}"
+
+    @staticmethod
+    def _remote_lock_key(canonical_cat: str, rel_subpath: str) -> str:
+        return f"remote:{canonical_cat}/{os.path.normcase(rel_subpath)}"
+
+    def _check_conflicts_locked(self, lock_keys: list[str]) -> list[tuple[str, TransferTask | None]]:
+        hits: list[tuple[str, TransferTask | None]] = []
+        seen: set[str] = set()
+        for k in lock_keys:
+            owner_id = self._active_targets.get(k)
+            if not owner_id or owner_id in seen:
+                continue
+            seen.add(owner_id)
+            task = self._tasks.get(owner_id)
+            if task is None or task.status in _ACTIVE_TASK_STATUSES:
+                hits.append((owner_id, task))
+        return hits
+
     async def start_download(
         self,
         *,
@@ -464,17 +839,26 @@ class ModelTransferManager:
         relative_subpath: str,
         token: str | None = None,
         expected_size: int | None = None,
+        overwrite: bool = True,
+        path_index: int | None = None,
         session: aiohttp.ClientSession | None = None,
     ) -> TransferTask:
-        canonical_cat, clean_rel, dest_path = resolve_download_target(target_category, relative_subpath)
-        target_key = f"dl:{os.path.normcase(dest_path)}"
+        canonical_cat, clean_rel, dest_path = resolve_download_target(
+            target_category, relative_subpath, path_index=path_index
+        )
+        local_key = self._local_lock_key(dest_path)
+        lock_keys = [local_key]
 
         with self._lock:
-            existing_id = self._active_targets.get(target_key)
-            if existing_id and existing_id in self._tasks:
-                existing = self._tasks[existing_id]
-                if existing.status in ("queued", "downloading"):
+            conflicts = self._check_conflicts_locked(lock_keys)
+            if conflicts:
+                _owner_id, existing = conflicts[0]
+                if existing is not None and existing.direction == "download":
                     return existing
+                raise TransferConflictError("目标路径存在正在进行的传输或迁移任务，请稍后再试")
+
+            if not overwrite and os.path.exists(dest_path):
+                raise FileExistsError(f"本地目标文件已存在: {canonical_cat}/{clean_rel}")
 
             task_id = uuid.uuid4().hex[:12]
             task = TransferTask(
@@ -487,13 +871,16 @@ class ModelTransferManager:
                 relative_path=clean_rel,
                 target_path=dest_path,
                 total_bytes=expected_size,
+                source_url=_strip_sensitive_query(download_url),
+                display_path=f"{canonical_cat}/{clean_rel}",
+                dst_path_index=path_index,
             )
             self._tasks[task_id] = task
-            self._active_targets[target_key] = task_id
+            self._active_targets[local_key] = task_id
 
         eff_token = resolve_effective_token(provider, token)
         handle = asyncio.create_task(
-            self._run_download_task(task, target_key, download_url, eff_token, session)
+            self._run_download_task(task, lock_keys, download_url, eff_token, session)
         )
         with self._lock:
             self._async_handles[task_id] = handle
@@ -507,6 +894,7 @@ class ModelTransferManager:
         relative_path: str,
         upload_mode: str = "raw",
         commit_message: str | None = None,
+        path_index: int | None = None,
     ) -> TransferTask:
         primary_info = safe_comfyui.get_primary_repo_info()
         if not primary_info["configured"]:
@@ -516,15 +904,31 @@ class ModelTransferManager:
         if mode not in ("raw", "encrypt_senc"):
             raise ValueError(f"不支持的上传模式: {upload_mode}")
 
-        canonical_cat, clean_rel, src_path = resolve_local_model_path(category, relative_path)
-        target_key = f"ul:{canonical_cat}/{clean_rel}:{mode}"
+        canonical_cat, clean_rel, src_path = resolve_local_model_path(
+            category, relative_path, path_index=path_index
+        )
+        local_key = self._local_lock_key(src_path)
+        if mode == "encrypt_senc" and not src_path.lower().endswith(".senc"):
+            remote_sub = f"{posixpath.splitext(clean_rel)[0]}.senc"
+        else:
+            remote_sub = clean_rel
+        remote_key = self._remote_lock_key(canonical_cat, remote_sub)
+        lock_keys = list(dict.fromkeys([local_key, remote_key]))
 
         with self._lock:
-            existing_id = self._active_targets.get(target_key)
-            if existing_id and existing_id in self._tasks:
-                existing = self._tasks[existing_id]
-                if existing.status in ("queued", "encrypting", "uploading"):
-                    return existing
+            conflicts = self._check_conflicts_locked(lock_keys)
+            if conflicts:
+                if len(conflicts) == 1:
+                    existing_id, existing = conflicts[0]
+                    if (
+                        existing is not None
+                        and existing.direction == "upload"
+                        and existing.upload_mode == mode
+                        and self._active_targets.get(local_key) == existing_id
+                        and self._active_targets.get(remote_key) == existing_id
+                    ):
+                        return existing
+                raise TransferConflictError("文件存在正在进行的传输或迁移任务，请稍后再试")
 
             task_id = uuid.uuid4().hex[:12]
             src_size = os.path.getsize(src_path)
@@ -539,12 +943,311 @@ class ModelTransferManager:
                 target_path=src_path,
                 total_bytes=src_size,
                 upload_mode=mode,
+                display_path=f"{canonical_cat}/{clean_rel}",
+                src_path_index=path_index,
             )
             self._tasks[task_id] = task
-            self._active_targets[target_key] = task_id
+            for k in lock_keys:
+                self._active_targets[k] = task_id
 
         handle = asyncio.create_task(
-            self._run_upload_task(task, target_key, primary_info, mode, commit_message)
+            self._run_upload_task(task, lock_keys, primary_info, mode, commit_message)
+        )
+        with self._lock:
+            self._async_handles[task_id] = handle
+        self._notify(task)
+        return task
+
+    async def start_move(
+        self,
+        *,
+        scope: str,
+        src_category: str,
+        relative_path: str,
+        dst_category: str,
+        dst_relative_path: str | None = None,
+        src_path_index: int | None = None,
+        dst_path_index: int | None = None,
+        remote_relative_path: str | None = None,
+        dst_remote_relative_path: str | None = None,
+        overwrite: bool = False,
+        commit_message: str | None = None,
+    ) -> dict[str, Any] | TransferTask:
+        norm_scope = (scope or "").strip().lower()
+        if norm_scope not in ("local", "remote", "both"):
+            raise ValueError(f"不支持的目录移动作用域 scope: {scope}")
+
+        valid_names = {c["name"] for c in list_available_categories()}
+        norm_src_cat = normalize_category(src_category)
+        norm_dst_cat = normalize_category(dst_category)
+        if norm_src_cat not in valid_names:
+            raise ValueError(f"不支持的源模型分类目录: {src_category}")
+        if norm_dst_cat not in valid_names:
+            raise ValueError(f"不支持的目标模型分类目录: {dst_category}")
+
+        clean_src_rel = _sanitize_relative_subpath(relative_path)
+        target_rel = dst_relative_path if dst_relative_path else clean_src_rel
+        clean_dst_rel = _sanitize_relative_subpath(target_rel)
+        clean_remote_src_rel = (
+            _sanitize_relative_subpath(remote_relative_path) if remote_relative_path else None
+        )
+        clean_remote_dst_rel = (
+            _sanitize_relative_subpath(dst_remote_relative_path) if dst_remote_relative_path else None
+        )
+
+        primary_info = safe_comfyui.get_primary_repo_info()
+        cache = self._primary_cache or _primary_repo_cache
+
+        if not primary_info["configured"]:
+            if norm_scope in ("remote", "both"):
+                raise ValueError("未配置主远程仓库，仅支持 scope='local'")
+
+            _, _, src_abs, _ = _resolve_local_model_with_base(
+                norm_src_cat, clean_src_rel, path_index=src_path_index
+            )
+            _, _, dst_abs = resolve_download_target(
+                norm_dst_cat, clean_dst_rel, path_index=dst_path_index
+            )
+            if _is_controlled_path(src_abs) or _is_controlled_path(dst_abs):
+                raise ValueError("禁止移动受控目录 (output/temp/user) 内的文件")
+            if _is_identical_local_target(src_abs, dst_abs, clean_src_rel, clean_dst_rel):
+                raise ValueError("源路径与目标路径完全相同，无需移动")
+            is_case_rename = _is_same_local_file_case_rename(src_abs, dst_abs, clean_src_rel, clean_dst_rel)
+            if os.path.exists(dst_abs) and not overwrite and not is_case_rename:
+                raise FileExistsError(f"本地目标路径已存在: {norm_dst_cat}/{clean_dst_rel}")
+
+            lock_keys = list(dict.fromkeys([
+                self._local_lock_key(src_abs),
+                self._local_lock_key(dst_abs),
+            ]))
+            sync_lock_id = f"sync_move_{uuid.uuid4().hex[:10]}"
+            with self._lock:
+                if self._check_conflicts_locked(lock_keys):
+                    raise TransferConflictError("源或目标路径存在正在进行的传输或迁移任务，请稍后再试")
+                for k in lock_keys:
+                    self._active_targets[k] = sync_lock_id
+            try:
+                moved = await asyncio.to_thread(
+                    move_local_model,
+                    src_category=norm_src_cat,
+                    relative_path=clean_src_rel,
+                    dst_category=norm_dst_cat,
+                    dst_relative_path=clean_dst_rel,
+                    src_path_index=src_path_index,
+                    dst_path_index=dst_path_index,
+                    overwrite=overwrite,
+                )
+                return {
+                    "mode": "sync",
+                    "ok": True,
+                    "local_moved": True,
+                    "remote_moved": False,
+                    "target": moved,
+                }
+            finally:
+                self._release_lock_keys(lock_keys, sync_lock_id)
+
+        # Primary repo is configured -> fail-closed index check
+        primary_result, primary_error = await cache.get(force_refresh=False)
+        if primary_result is None:
+            raise PrimaryRepoUnavailableError(
+                primary_error or "主远程仓库索引不可用，无法校验模型同步状态（Fail-Closed）"
+            )
+
+        remote_map: dict[tuple[str, str], tuple[str, RepoFile]] = {}
+        remote_norm_map: dict[tuple[str, str], tuple[str, RepoFile]] = {}
+        for rf in primary_result.files:
+            rcat = rf.category or rf.recommended_category
+            rsub = (rf.relative_subpath or rf.name).replace("\\", "/").lstrip("/")
+            remote_map[(rcat, rsub)] = (rsub, rf)
+            remote_norm_map.setdefault((rcat, os.path.normcase(rsub)), (rsub, rf))
+
+        def _lookup_remote(cat_name: str, sub_path: str) -> tuple[str, RepoFile] | None:
+            hit = remote_map.get((cat_name, sub_path))
+            if hit is not None:
+                return hit
+            return remote_norm_map.get((cat_name, os.path.normcase(sub_path)))
+
+        src_abs: str | None = None
+        local_exists = False
+        try:
+            _, _, src_abs, _ = _resolve_local_model_with_base(
+                norm_src_cat, clean_src_rel, path_index=src_path_index
+            )
+            local_exists = True
+        except FileNotFoundError:
+            local_exists = False
+
+        canonical_remote_match = _lookup_remote(norm_src_cat, clean_src_rel)
+        if canonical_remote_match is None and local_exists and not clean_src_rel.lower().endswith(".senc"):
+            enc_rel = posixpath.splitext(clean_src_rel)[0] + ".senc"
+            local_senc_exists = False
+            try:
+                resolve_local_model_path(norm_src_cat, enc_rel)
+                local_senc_exists = True
+            except FileNotFoundError:
+                local_senc_exists = False
+            if not local_senc_exists:
+                canonical_remote_match = _lookup_remote(norm_src_cat, enc_rel)
+
+        if clean_remote_src_rel is not None:
+            explicit_remote_match = _lookup_remote(norm_src_cat, clean_remote_src_rel)
+            if local_exists and (explicit_remote_match is not None or canonical_remote_match is not None):
+                if norm_scope != "both":
+                    raise ValueError("该模型已在本地与主远程仓库同步，必须选择 scope='both' 同时修改双侧目录")
+            if explicit_remote_match is None:
+                if norm_scope in ("remote", "both"):
+                    raise FileNotFoundError(
+                        f"主远程仓库未找到指定的远端模型文件: scy_models/{norm_src_cat}/{clean_remote_src_rel}"
+                    )
+                remote_match = None
+            else:
+                remote_match = explicit_remote_match
+        else:
+            remote_match = canonical_remote_match
+
+        remote_exists = remote_match is not None
+
+        if not local_exists and not remote_exists:
+            raise FileNotFoundError(f"本地与主远程仓库均未找到模型文件: {norm_src_cat}/{clean_src_rel}")
+        if local_exists and remote_exists:
+            if norm_scope != "both":
+                raise ValueError("该模型已在本地与主远程仓库同步，必须选择 scope='both' 同时修改双侧目录")
+        elif local_exists and not remote_exists:
+            if norm_scope != "local":
+                raise ValueError("该模型仅存在于本地，仅支持 scope='local'")
+        elif remote_exists and not local_exists:
+            if norm_scope != "remote":
+                raise ValueError("该模型仅存在于主远程仓库，仅支持 scope='remote'")
+
+        dst_abs: str | None = None
+        if norm_scope in ("local", "both"):
+            assert src_abs is not None
+            _, _, dst_abs = resolve_download_target(
+                norm_dst_cat, clean_dst_rel, path_index=dst_path_index
+            )
+            if _is_controlled_path(src_abs) or _is_controlled_path(dst_abs):
+                raise ValueError("禁止移动受控目录 (output/temp/user) 内的文件")
+            if _is_identical_local_target(src_abs, dst_abs, clean_src_rel, clean_dst_rel):
+                raise ValueError("源路径与目标路径完全相同，无需移动")
+            is_case_rename = _is_same_local_file_case_rename(src_abs, dst_abs, clean_src_rel, clean_dst_rel)
+            if os.path.exists(dst_abs) and not overwrite and not is_case_rename:
+                raise FileExistsError(f"本地目标路径已存在: {norm_dst_cat}/{clean_dst_rel}")
+
+        effective_remote_src_sub = ""
+        effective_remote_dst_sub = ""
+        if norm_scope in ("remote", "both"):
+            assert remote_match is not None
+            effective_remote_src_sub = remote_match[0]
+            if clean_remote_dst_rel is not None:
+                effective_remote_dst_sub = clean_remote_dst_rel
+            elif (
+                norm_scope == "both"
+                and effective_remote_src_sub.lower().endswith(".senc")
+                and not clean_dst_rel.lower().endswith(".senc")
+            ):
+                effective_remote_dst_sub = f"{posixpath.splitext(clean_dst_rel)[0]}.senc"
+            else:
+                effective_remote_dst_sub = clean_dst_rel
+
+            if (norm_src_cat, effective_remote_src_sub) == (norm_dst_cat, effective_remote_dst_sub):
+                raise ValueError("远端源路径与目标路径完全相同，无需移动")
+            if (norm_dst_cat, effective_remote_dst_sub) in remote_map and not overwrite:
+                raise FileExistsError(
+                    f"主远程仓库目标路径已存在: scy_models/{norm_dst_cat}/{effective_remote_dst_sub}"
+                )
+
+        if norm_scope == "local":
+            assert src_abs is not None and dst_abs is not None
+            lock_keys = list(dict.fromkeys([
+                self._local_lock_key(src_abs),
+                self._local_lock_key(dst_abs),
+            ]))
+            sync_lock_id = f"sync_move_{uuid.uuid4().hex[:10]}"
+            with self._lock:
+                if self._check_conflicts_locked(lock_keys):
+                    raise TransferConflictError("源或目标路径存在正在进行的传输或迁移任务，请稍后再试")
+                for k in lock_keys:
+                    self._active_targets[k] = sync_lock_id
+            try:
+                moved = await asyncio.to_thread(
+                    move_local_model,
+                    src_category=norm_src_cat,
+                    relative_path=clean_src_rel,
+                    dst_category=norm_dst_cat,
+                    dst_relative_path=clean_dst_rel,
+                    src_path_index=src_path_index,
+                    dst_path_index=dst_path_index,
+                    overwrite=overwrite,
+                )
+                return {
+                    "mode": "sync",
+                    "ok": True,
+                    "local_moved": True,
+                    "remote_moved": False,
+                    "target": moved,
+                }
+            finally:
+                self._release_lock_keys(lock_keys, sync_lock_id)
+
+        # Async move for scope == "remote" | "both"
+        lock_keys = [
+            self._remote_lock_key(norm_src_cat, effective_remote_src_sub),
+            self._remote_lock_key(norm_dst_cat, effective_remote_dst_sub),
+        ]
+        if norm_scope == "both":
+            assert src_abs is not None and dst_abs is not None
+            lock_keys.extend([
+                self._local_lock_key(src_abs),
+                self._local_lock_key(dst_abs),
+            ])
+        lock_keys = list(dict.fromkeys(lock_keys))
+
+        with self._lock:
+            if self._check_conflicts_locked(lock_keys):
+                raise TransferConflictError("源或目标路径存在正在进行的传输或迁移任务，请稍后再试")
+
+            task_id = uuid.uuid4().hex[:12]
+            task = TransferTask(
+                task_id=task_id,
+                direction="move",
+                status="queued",
+                provider=primary_info["provider"],
+                name=os.path.basename(clean_dst_rel),
+                category=norm_src_cat,
+                relative_path=clean_src_rel,
+                target_path=(dst_abs if dst_abs is not None else f"scy_models/{norm_dst_cat}/{effective_remote_dst_sub}"),
+                remote_path=f"scy_models/{norm_dst_cat}/{effective_remote_dst_sub}",
+                display_path=f"{norm_src_cat}/{clean_src_rel} -> {norm_dst_cat}/{clean_dst_rel}",
+                dst_category=norm_dst_cat,
+                dst_relative_path=clean_dst_rel,
+                src_path_index=src_path_index,
+                dst_path_index=dst_path_index,
+                partial=False,
+                local_moved=(False if norm_scope == "both" else None),
+                remote_moved=False,
+            )
+            self._tasks[task_id] = task
+            for k in lock_keys:
+                self._active_targets[k] = task_id
+
+        handle = asyncio.create_task(
+            self._run_move_task(
+                task=task,
+                lock_keys=lock_keys,
+                primary_info=primary_info,
+                scope=norm_scope,
+                src_category=norm_src_cat,
+                clean_src_rel=clean_src_rel,
+                dst_category=norm_dst_cat,
+                clean_dst_rel=clean_dst_rel,
+                src_path_index=src_path_index,
+                dst_path_index=dst_path_index,
+                remote_src_sub=effective_remote_src_sub,
+                remote_dst_sub=effective_remote_dst_sub,
+                overwrite=overwrite,
+                commit_message=commit_message,
+            )
         )
         with self._lock:
             self._async_handles[task_id] = handle
@@ -578,7 +1281,7 @@ class ModelTransferManager:
     async def _run_download_task(
         self,
         task: TransferTask,
-        target_key: str,
+        lock_keys: list[str],
         download_url: str,
         token: str | None,
         external_session: aiohttp.ClientSession | None,
@@ -631,8 +1334,7 @@ class ModelTransferManager:
         finally:
             if owns_session and session is not None:
                 await session.close()
-            with self._lock:
-                self._active_targets.pop(target_key, None)
+            self._release_lock_keys(lock_keys, task.task_id)
 
     def _cleanup_part(self, part_path: str) -> None:
         try:
@@ -793,9 +1495,9 @@ class ModelTransferManager:
                 chunk_bytes[idx] = written
                 total_done = sum(chunk_bytes)
                 now = time.monotonic()
-                task.transferred_bytes = total_done
+                task.transferred_bytes = max(task.transferred_bytes, total_done)
                 elapsed = max(0.05, now - start_time)
-                task.speed_bps = total_done / elapsed
+                task.speed_bps = task.transferred_bytes / elapsed
                 if now - last_notify >= 0.25:
                     last_notify = now
                     self._notify(task)
@@ -892,7 +1594,7 @@ class ModelTransferManager:
     async def _run_upload_task(
         self,
         task: TransferTask,
-        target_key: str,
+        lock_keys: list[str],
         primary_info: dict[str, Any],
         upload_mode: str,
         commit_message: str | None,
@@ -959,8 +1661,89 @@ class ModelTransferManager:
                         os.remove(temp_senc_path)
                 except OSError:
                     pass
-            with self._lock:
-                self._active_targets.pop(target_key, None)
+            self._release_lock_keys(lock_keys, task.task_id)
+
+    async def _run_move_task(
+        self,
+        *,
+        task: TransferTask,
+        lock_keys: list[str],
+        primary_info: dict[str, Any],
+        scope: str,
+        src_category: str,
+        clean_src_rel: str,
+        dst_category: str,
+        clean_dst_rel: str,
+        src_path_index: int | None,
+        dst_path_index: int | None,
+        remote_src_sub: str,
+        remote_dst_sub: str,
+        overwrite: bool,
+        commit_message: str | None,
+    ) -> None:
+        sem = self._get_upload_sem()
+        cache = self._primary_cache or _primary_repo_cache
+        try:
+            async with sem:
+                task.status = "moving_remote"
+                self._notify(task)
+
+                remote_res = await move_file_in_repo(
+                    repo_input=primary_info["repo"],
+                    provider=primary_info["provider"],
+                    revision=primary_info["revision"] or None,
+                    endpoint=primary_info["hf_endpoint"] or None,
+                    src_category=src_category,
+                    src_relative_subpath=remote_src_sub,
+                    dst_category=dst_category,
+                    dst_relative_subpath=remote_dst_sub,
+                    overwrite=overwrite,
+                    commit_message=commit_message,
+                )
+                task.remote_moved = True
+                task.remote_path = remote_res.get("dst_remote_path") or task.remote_path
+                cache.invalidate()
+
+                if scope == "both":
+                    task.status = "moving_local"
+                    self._notify(task)
+                    try:
+                        local_res = await asyncio.to_thread(
+                            move_local_model,
+                            src_category=src_category,
+                            relative_path=clean_src_rel,
+                            dst_category=dst_category,
+                            dst_relative_path=clean_dst_rel,
+                            src_path_index=src_path_index,
+                            dst_path_index=dst_path_index,
+                            overwrite=overwrite,
+                        )
+                        task.local_moved = True
+                        task.target_path = local_res.get("dst_path") or task.target_path
+                    except Exception as local_exc:
+                        task.status = "failed"
+                        task.partial = True
+                        task.remote_moved = True
+                        task.local_moved = False
+                        task.error = f"主仓库已迁移，本地迁移失败，请刷新后重试: {local_exc}"
+                        self._notify(task)
+                        logger.error("Partial move failure (%s): %s", task.name, local_exc)
+                        return
+
+                task.status = "completed"
+                self._notify(task)
+        except asyncio.CancelledError:
+            task.status = "cancelled"
+            task.error = "已取消迁移"
+            self._notify(task)
+            raise
+        except Exception as exc:
+            task.status = "failed"
+            task.error = str(exc)
+            self._notify(task)
+            logger.error("Model move failed (%s): %s", task.name, exc)
+        finally:
+            self._release_lock_keys(lock_keys, task.task_id)
 
 
 _primary_repo_cache = PrimaryRepoCache()
